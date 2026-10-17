@@ -1,0 +1,2 @@
+#!/bin/bash
+exec sudo -u claude /home/drdr/.local/bin/claude-unsafe "$@"

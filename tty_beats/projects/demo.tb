@@ -1,0 +1,34 @@
+# tty_beats demo loop - load with: tb load projects/demo.tb
+tempo 124
+loop 2
+master gain -1
+fx master add comp threshold=-10 ratio=2 attack=20 release=150 knee=6 makeup=1
+
+track add kick kick.wav
+track kick pattern "X...x...X...x... X...x...X...x.x."
+track kick gain -6
+
+track add clap clap.wav
+track clap pattern "....X.......X..."
+track clap gain -9
+fx clap add delay time=242 feedback=25 mix=15 pingpong=1 damp=5000
+
+track add hat hat.wav
+track hat pattern "..x...x...x...xo"
+track hat gain -12
+track hat pan 0.25
+track hat nudge 0 10
+track hat choke 1
+
+track add openhat openhat.wav
+track openhat pattern "......X......o.."
+track openhat gain -18
+track openhat pan -0.2
+track openhat choke 1
+
+track add bass bass_c2.wav
+track bass pattern "..X...x...X.o.x."
+track bass pitch -3
+track bass gain -8
+fx bass add drive drive=9 tone=4000
+fx bass add filter mode=0 cutoff=900 reso=25

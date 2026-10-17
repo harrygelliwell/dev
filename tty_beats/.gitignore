@@ -1,0 +1,3 @@
+build/
+.tb.sock
+*.wav.tmp

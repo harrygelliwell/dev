@@ -1,3 +1,3 @@
-echo "###" >> ~/txt/notes.txt
-date >> ~/txt/notes.txt
-echo $1 >> ~/txt/notes.txt
+echo "###" >> ~/txt/static.notes
+date >> ~/txt/static.notes
+echo $1 >> ~/txt/static.notes

@@ -1,0 +1,58 @@
+# tty_beats - boom bap, 90 bpm, 16th swing via nudge
+tempo 90
+loop 4
+master gain -2
+master fx add eq low_gain=2 low_freq=90 high_gain=-1.5 high_freq=9000
+master fx add drive drive=3 tone=11000
+master fx add comp threshold=-14 ratio=3 attack=15 release=1/16 knee=6 makeup=2
+
+track add kick kick.wav
+track kick pattern "X......x..X..... X......x.x....x."
+track kick bar 4 "X......x.xX...x."
+track kick gain -5
+track kick nudge 0 16
+track kick fx add eq low_gain=3 low_freq=60 mid_gain=-3 mid_freq=400 mid_q=1
+
+track add snare snare.wav
+track snare pattern "....X..o....X... ....X.......X.o."
+track snare gain -7
+track snare nudge 0 16
+track snare fx add eq mid_gain=3 mid_freq=220 mid_q=1 high_gain=2 high_freq=5000
+track snare fx add comp threshold=-20 ratio=4 attack=5 release=80 makeup=3
+
+track add clap clap.wav
+track clap pattern "....X.......X..."
+track clap gain -16
+track clap pan 0.15
+
+track add hat hat.wav
+track hat pattern "x.o.x.oox.o.x.o."
+track hat gain -11
+track hat nudge 0 16
+track hat choke 1
+track hat fx add filter mode=1 cutoff=6000 reso=5
+
+track add openhat openhat.wav
+track openhat pattern "................ ..............x."
+track openhat gain -20
+track openhat choke 1
+
+track add bass bass_c2.wav
+track bass pattern "X......x..X..... X......x.x......"
+track bass pitch -5
+track bass gain -9
+track bass nudge 0 16
+track bass fx add filter mode=0 cutoff=450 reso=20
+track bass fx add drive drive=6 tone=3000
+
+track add rim rim.wav
+track rim pattern "................ ...........o...."
+track rim gain -18
+track rim pan -0.3
+track rim nudge 0 16
+
+lfo add sway sine 2
+lfo sway to hat pan 0.3
+
+# sidechain: each kick ducks the bass for a 16th
+track kick sidechain bass -8 1/16

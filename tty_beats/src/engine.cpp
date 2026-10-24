@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <sndfile.h>
+#include <sstream>
 
 static float db2lin(float db) { return std::pow(10.f, db / 20.f); }
 
@@ -31,7 +32,7 @@ FxInstance::~FxInstance() {
 }
 
 TrackState::TrackState() {
-    for (auto& b : buf) b.assign(MAX_BLOCK, 0.f);
+    for (auto& b : buf) b.fill(0.f);
 }
 
 int parse_shape(const std::string& s) {
@@ -64,19 +65,148 @@ bool parse_rate(const std::string& s, bool& sync, double& value) {
     return a > 0 && b > 0 && beats >= 1.0 / 16 && beats <= 256;
 }
 
-std::vector<float> parse_pattern(const std::string& p, std::string& err) {
-    std::vector<float> v;
-    for (char c : p) {
-        if (c == ' ' || c == '|') continue;
-        if (c == '.' || c == '-' || c == '_') v.push_back(0);
-        else if (c == 'x') v.push_back(0.75f);
-        else if (c == 'X') v.push_back(1.f);
-        else if (c == 'o') v.push_back(0.4f);
-        else if (c >= '1' && c <= '9') v.push_back((c - '0') / 9.f);
+bool rate_value(const std::string& s, const std::string& unit, double bpm, float& value) {
+    bool sync;
+    double v;
+    if (!parse_rate(s, sync, v)) return false;
+    double hz = sync ? bpm / 60.0 / v : v;
+    value = (float)(unit == "ms" ? 1000.0 / hz : hz);
+    return true;
+}
+
+std::vector<std::string> pattern_steps(const std::string& p) {
+    std::vector<std::string> steps;
+    for (size_t i = 0; i < p.size(); i++) {
+        if (p[i] == ' ' || p[i] == '|') continue;
+        if (p[i] == '~' && !steps.empty()) {  // ~-20: a sign, then digits ('.' and '-' are rests)
+            size_t j = i + 1;
+            if (j < p.size() && (p[j] == '-' || p[j] == '+')) j++;
+            while (j < p.size() && isdigit((unsigned char)p[j])) j++;
+            steps.back() += p.substr(i, j - i);
+            i = j - 1;
+        } else if (p[i] == ':' && !steps.empty()) {  // :c3,eb4 - letter, accidental, octave digit
+            size_t j = i + 1;
+            while (j < p.size() && strchr("abcdefgABCDEFG", p[j])) {
+                j++;
+                if (j < p.size() && (p[j] == '#' || p[j] == 'b')) j++;
+                if (j < p.size() && isdigit((unsigned char)p[j])) j++;
+                if (j < p.size() && p[j] == ',') j++;
+                else break;
+            }
+            steps.back() += p.substr(i, j - i);
+            i = j - 1;
+        } else if ((p[i] == '[' || p[i] == '{' || p[i] == '(') && !steps.empty()) {
+            size_t j = p.find(p[i] == '[' ? ']' : p[i] == '{' ? '}' : ')', i);
+            if (j == std::string::npos) j = p.size() - 1;
+            steps.back() += p.substr(i, j - i + 1);
+            i = j;
+        } else {
+            steps.push_back(p.substr(i, 1));
+        }
+    }
+    return steps;
+}
+
+int parse_note(const std::string& s) {
+    static const int pcs[] = {9, 11, 0, 2, 4, 5, 7};  // a..g
+    if (s.size() < 2 || tolower(s[0]) < 'a' || tolower(s[0]) > 'g') return -1;
+    int n = pcs[tolower(s[0]) - 'a'];
+    size_t i = 1;
+    if (s[i] == '#' || s[i] == 'b') n += s[i++] == '#' ? 1 : -1;
+    if (i + 1 != s.size() || !isdigit((unsigned char)s[i])) return -1;
+    n += (s[i] - '0' + 1) * 12;
+    return n >= 0 && n <= 127 ? n : -1;
+}
+
+std::string note_name(int n) {
+    static const char* names[] = {"c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b"};
+    return names[n % 12] + std::to_string(n / 12 - 1);
+}
+
+bool parse_cond(const std::string& s, Cond& c) {
+    char* end;
+    double v = std::strtod(s.c_str(), &end);
+    if (std::string(end) == "%") return (c.prob = (float)(v / 100)) > 0 && v <= 100;
+    return *end == 0 && (c.every = (int)v) >= 1 && v == c.every;
+}
+
+std::vector<Step> parse_pattern(const std::string& p, std::string& err) {
+    std::vector<Step> v;
+    for (auto& text : pattern_steps(p)) {
+        Step st;
+        char c = text[0];
+        if (c == '.' || c == '-' || c == '_') st.vel = 0;
+        else if (c == 'x') st.vel = 0.75f;
+        else if (c == 'X') st.vel = 1.f;
+        else if (c == 'o') st.vel = 0.4f;
+        else if (c >= '1' && c <= '9') st.vel = (c - '0') / 9.f;
         else {
             err = std::string("bad pattern char '") + c + "' (use . x X o 1-9, spaces and | are ignored)";
             return {};
         }
+        // char :notes? ~nudge? {cond}? [n]? {cond}? (length)?  - a {cond} after [n] belongs to the repeat
+        bool repeat = false, step_cond = false, repeat_cond = false, nudged = false, ok = true;
+        for (size_t i = 1; i < text.size() && ok;) {
+            if (text[i] == ':') {
+                size_t j = text.find_first_of("~[{(", i);
+                std::string list = text.substr(i + 1, j == std::string::npos ? std::string::npos : j - i - 1);
+                std::istringstream in(list);
+                for (std::string n; ok && std::getline(in, n, ',');) {
+                    int note = parse_note(n);
+                    ok = note >= 0 && (int)st.notes.size() < MAX_NOTES;
+                    st.notes.push_back(note);
+                }
+                ok = ok && !list.empty() && list.back() != ',';
+                i = j == std::string::npos ? text.size() : j;
+                continue;
+            }
+            if (text[i] == '(') {  // (2) steps, (0.3), (50%), (120ms)
+                size_t j = text.find(')', i);
+                std::string in = text.substr(i + 1, j == std::string::npos ? std::string::npos : j - i - 1);
+                char* end;
+                double v = std::strtod(in.c_str(), &end);
+                std::string unit = end;
+                ok = j != std::string::npos && v > 0 && st.len == 0 && st.len_ms == 0 && (unit.empty() || unit == "%" || unit == "ms");
+                if (unit == "ms") st.len_ms = (float)v;
+                else st.len = (float)(unit == "%" ? v / 100 : v);
+                i = j == std::string::npos ? text.size() : j + 1;
+                continue;
+            }
+            if (text[i] == '~') {
+                size_t j = text.find_first_of("[{", i);
+                std::string num = text.substr(i + 1, j == std::string::npos ? std::string::npos : j - i - 1);
+                char* end;
+                double v = std::strtod(num.c_str(), &end);
+                ok = !nudged && !num.empty() && *end == 0 && v >= -50 && v <= 50;
+                st.nudge = (float)(v / 100);
+                nudged = true;
+                i = j == std::string::npos ? text.size() : j;
+                continue;
+            }
+            char open = text[i], close = open == '[' ? ']' : '}';
+            size_t j = text.find(close, i);
+            if (j == std::string::npos || (open != '[' && open != '{')) {
+                ok = false;
+                break;
+            }
+            std::string in = text.substr(i + 1, j - i - 1);
+            if (open == '[') {
+                char* end;
+                st.repeats = (int)strtol(in.c_str(), &end, 10);
+                ok = !repeat && *end == 0 && st.repeats >= 1 && st.repeats <= 128;
+                repeat = true;
+            } else {
+                bool& seen = repeat ? repeat_cond : step_cond;  // one each, the step's before [n]
+                ok = !seen && parse_cond(in, repeat ? st.repeat_cond : st.cond);
+                seen = true;
+            }
+            i = j + 1;
+        }
+        if (!ok) {
+            err = "bad step '" + text + "' (x:c3,e3 notes, x~30 nudge -50..50, x{4} every 4th time, x{25%} chance, x[8] repeat 2..128, x(2) length in steps/%/ms; all: x:c3~-10{50%}[8]{4}(50%))";
+            return {};
+        }
+        v.push_back(st);
     }
     if (v.size() > 1024) err = "pattern too long (max 1024 steps)";
     return v;
@@ -109,16 +239,28 @@ void Engine::gc() {
 void Engine::apply_new_snapshot(Snapshot& s) {
     if (s.rewind != rewind_seen_) {
         rewind_seen_ = s.rewind;
-        step_ = 0;
+        step_ = s.lo;
         frac_ = 0;
         free_ = 0;
         count_++;
+        loops_ = 0;
+        rng_ = 0x2545F491;  // the same random choices after every rewind
         rewound_ = true;
+        for (auto& t : s.tracks) t.st->repeats_left = 0;
     }
-    if (step_ >= s.loop_steps) step_ %= s.loop_steps;
+    if (s.jump_seq != jump_seen_) {
+        jump_seen_ = s.jump_seq;
+        step_ = s.jump_step;
+        frac_ = 0;
+        count_++;
+        for (auto& t : s.tracks) t.st->repeats_left = 0;
+    }
+    if (step_ < s.lo) step_ = s.lo;
+    else if (step_ >= s.hi) step_ = s.lo + (step_ - s.lo) % (s.hi - s.lo);
     if (s.preview_seq != preview_seen_) {
         preview_seen_ = s.preview_seq;
-        preview_ = {s.preview.get(), 0, 1};
+        if (s.preview_on) preview_ = {s.preview.get(), 0, 1};
+        else if (preview_.s && !preview_.release) preview_.release = CHOKE_FADE;
     }
 
     auto apply_fx = [](std::vector<FxRT>& chain) {
@@ -138,7 +280,8 @@ void Engine::apply_new_snapshot(Snapshot& s) {
     apply_fx(s.master_fx);
 }
 
-void Engine::process(float* outL, float* outR, int frames) {
+void Engine::process(float* outL, float* outR, int frames, MidiOut* midi) {
+    midi_ = midi;
     Snapshot* s;
     for (;;) {
         s = current_.load();
@@ -158,28 +301,10 @@ void Engine::process(float* outL, float* outR, int frames) {
     for (int off = 0, n; off < frames; off += n) {
         n = std::min(MOD_BLOCK, frames - off);
         if (s->playing) n = std::min(n, std::max(1, (int)std::ceil((1 - frac_) * sr * 60.0 / s->bpm / 4.0)));
+        frame_ = off;
         process_block(*s, outL + off, outR + off, n);
     }
     blocks.fetch_add(1, std::memory_order_relaxed);
-}
-
-void Engine::fire(Snapshot& s, TrackRT& t, long step) {
-    float vel = t.pattern[step % t.pattern.size()];
-    if (vel <= 0 || !t.sample) return;
-    if (t.choke)
-        for (auto& o : s.tracks)
-            if (o.choke == t.choke)
-                for (auto& v : o.st->voices)
-                    if (v.s && !v.release) v.release = CHOKE_FADE;
-    Voice* best = nullptr;
-    for (auto& v : t.st->voices) {
-        if (!v.s) { best = &v; break; }
-        if (!best || v.pos > best->pos) best = &v;  // steal the oldest
-    }
-    best->s = t.sample.get();
-    best->pos = 0;
-    best->gain = vel;
-    best->release = 0;
 }
 
 static float next_random(unsigned& s) {
@@ -187,6 +312,125 @@ static float next_random(unsigned& s) {
     s ^= s >> 17;
     s ^= s << 5;
     return s / 2147483648.f - 1;
+}
+
+static void restart(LfoState& st) {
+    st.phase = 0;
+    st.done = false;
+    st.held = next_random(st.seed);
+}
+
+bool Engine::passes(const Cond& c, long count) {
+    if (count % c.every) return false;
+    return c.prob >= 1 || (next_random(rng_) + 1) / 2 < c.prob;
+}
+
+// The pattern a track plays at loop step g (null: nothing) and the step within it. A free
+// track counts steps since the rewind in the pattern that plays at g; `next` is the step after.
+PatRT* Engine::locate(const Snapshot& s, TrackRT& t, int g, bool next, long& local) const {
+    int p = s.cur;
+    local = g;
+    if (s.song) {
+        int bar = g / STEPS_PER_BAR;
+        p = bar < (int)s.bar_pat.size() ? s.bar_pat[bar] : -1;
+        if (p < 0) return nullptr;
+        local = (g - s.bar_run[bar] * STEPS_PER_BAR) % s.pat_len[p];
+    }
+    if (t.free) local = free_ + next;
+    PatRT& pat = t.pats[p];
+    return pat.steps.empty() ? nullptr : &pat;
+}
+
+// The current (or, early by nudge, the next) step's hit. A repeat (x[4]) schedules the
+// rest across one step length. Conditions count how often this step came up since rewind.
+void Engine::fire(Snapshot& s, TrackRT& t, bool next) {
+    int g = step_ + next, loops = loops_;
+    if (g >= s.hi) g = s.lo, loops++;
+    long local;
+    PatRT* pat = locate(s, t, g, next, local);
+    if (!pat) return;
+    long len = (long)pat->steps.size(), idx = local % len, count;
+    if (t.free) {
+        count = local / len + 1;
+    } else {
+        long in_loop = g - s.lo, c = in_loop % len;
+        count = loops * ((s.hi - s.lo - c + len - 1) / len) + in_loop / len + 1;
+    }
+    const Step* st = &pat->steps[idx];
+    if (st->vel <= 0 || !passes(st->cond, count)) return;
+    for (auto& p : t.pats)  // the previous hit's locks end here
+        for (auto& l : p.locks)
+            if (l.on) *l.base = l.orig, l.on = false;
+    for (auto& l : pat->locks)
+        if (l.step == idx && passes(l.cond, count)) *l.base = l.value, l.on = true;
+    hit(s, t, *st);
+    if (st->repeats > 1 && passes(st->repeat_cond, count)) {
+        TrackState& ts = *t.st;
+        ts.repeats_left = st->repeats - 1;
+        ts.repeat_dt = 1.0 / st->repeats;
+        ts.repeat_at = count_ + frac_ + ts.repeat_dt;
+        ts.repeat_idx = idx;
+        ts.repeat_pat = pat - t.pats.data();
+    }
+}
+
+// A hit plays the step's notes (the root if it names none): sample voices at the
+// notes' pitches, or note-ons that last until the track's next note or the step's length.
+void Engine::hit(Snapshot& s, TrackRT& t, const Step& step) {
+    for (int i : t.triggers) restart(*s.lfos[i].st);  // also from muted or sample-less tracks
+    const int* notes = step.notes.empty() ? &t.root : step.notes.data();
+    size_t count = step.notes.empty() ? 1 : step.notes.size();
+    if (t.kind != SAMPLE) {
+        notes_off(t);
+        if (t.kind == MIDI && !t.audible) return;  // mute and solo cannot work through the gain here
+        int transpose = (int)std::lround(t.pitch + t.mod_pitch);
+        TrackState& ts = *t.st;
+        for (size_t k = 0; k < count; k++) {
+            int n = std::clamp(notes[k] + transpose, 0, 127);
+            note(t, n, step.vel);
+            ts.held[ts.nheld++] = n;
+        }
+        ts.held_channel = t.channel;
+        double len = step.len_ms > 0 ? step.len_ms / 1000.0 * s.bpm / 60 * 4 : step.len;
+        ts.off_at = len > 0 ? count_ + frac_ + len : -1;
+        return;
+    }
+    if (!t.sample) return;
+    if (t.choke)
+        for (auto& o : s.tracks)
+            if (o.choke == t.choke)
+                for (auto& v : o.st->voices)
+                    if (v.s && !v.release) v.release = CHOKE_FADE;
+    for (size_t k = 0; k < count; k++) {
+        Voice* best = nullptr;
+        for (auto& v : t.st->voices) {
+            if (!v.s) { best = &v; break; }
+            if (!best || v.pos > best->pos) best = &v;  // steal the oldest
+        }
+        *best = {t.sample.get(), 0, step.vel, 0, std::pow(2.0, (notes[k] - t.root) / 12.0)};
+    }
+}
+
+void Engine::note(TrackRT& t, int n, float vel) {
+    if (t.kind == SYNTH && !t.fx.empty()) {
+        auto* d = t.fx[0].fx->lib->desc;
+        if (vel > 0) d->note_on(t.fx[0].fx->inst, n, vel);
+        else d->note_off(t.fx[0].fx->inst, n);
+    } else if (t.kind == MIDI && midi_ && midi_->count < 1024) {
+        int ch = (vel > 0 ? t.channel : t.st->held_channel) - 1;
+        auto& e = midi_->events[midi_->count++];
+        e.frame = frame_;
+        e.data[0] = (unsigned char)((vel > 0 ? 0x90 : 0x80) | ch);
+        e.data[1] = (unsigned char)n;
+        e.data[2] = (unsigned char)(vel > 0 ? std::clamp((int)std::lround(vel * 127), 1, 127) : 0);
+    }
+}
+
+void Engine::notes_off(TrackRT& t) {
+    TrackState& ts = *t.st;
+    for (int i = 0; i < ts.nheld; i++) note(t, ts.held[i], 0);
+    ts.nheld = 0;
+    ts.off_at = -1;
 }
 
 static float lfo_shape(int shape, double p, float held) {
@@ -217,20 +461,25 @@ void Engine::update_mods(Snapshot& s, int n) {
     for (auto& l : s.lfos) {
         LfoState& st = *l.st;
         if ((l.reset && loop_restart_) || (rewound_ && (l.sync || l.reset))) {
-            st.phase = 0;
             st.seed = 0x9E3779B9;
-            st.held = next_random(st.seed);
+            restart(st);
         }
         // Sampled in the middle of the block; blocks start on steps, so synced edges land exactly.
         double hz = l.sync ? (s.playing ? s.bpm / 60.0 / l.rate : 0) : l.rate;
         double inc = hz * std::pow(2.0, l.mod_rate) * n / sr;
-        double p = st.phase + inc / 2 + (l.phase + l.mod_phase) / 360.0;
-        st.value = lfo_shape(l.shape, p - std::floor(p), st.held) * std::clamp(l.depth + l.mod_depth, 0.f, 1.f);
+        bool hold = l.oneshot && st.done;  // a finished oneshot holds its end value
+        double cycle = hold ? 1 : st.phase + inc / 2;
+        if (l.oneshot) cycle = std::min(cycle, 0.999999);  // never wrap into the next cycle
+        double p = cycle + (l.phase + l.mod_phase) / 360.0;
+        float v = lfo_shape(l.shape, p - std::floor(p), st.held);
+        if (l.uni) v = (v + 1) / 2;
+        st.value = v * std::clamp(l.depth + l.mod_depth, 0.f, 1.f);
         st.out.store(st.value, std::memory_order_relaxed);
+        if (hold) continue;
         st.phase += inc;
-        if (st.phase >= 1) {
-            st.phase -= std::floor(st.phase);
-            st.held = next_random(st.seed);
+        if (st.phase >= 1 - 1e-9) {
+            if (l.oneshot) st.phase = 1, st.done = true;
+            else st.phase -= std::floor(st.phase), st.held = next_random(st.seed);
         }
     }
     loop_restart_ = rewound_ = false;
@@ -258,8 +507,47 @@ void Engine::update_mods(Snapshot& s, int n) {
     s.master_gain = db2lin(s.master_db + s.mod_master);
 }
 
-static double nudge_at(const TrackRT& t, long step) {
-    return t.nudge.empty() ? 0 : t.nudge[step % t.nudge.size()];
+static double nudge_at(const PatRT& p, long step) {
+    double n = p.nudge.empty() ? 0 : p.nudge[step % p.nudge.size()];
+    return std::clamp(n + p.steps[step % p.steps.size()].nudge, -0.5, 0.5);
+}
+
+// Fires the hits due at the current position; returns when the next one is due
+// (in steps, 1 = next step boundary). A hit of step k sounds at k + nudge
+// (|nudge| <= 0.5), so only the current step and early hits of the next step
+// can be due. Loop tracks count steps within the loop, free tracks since rewind.
+double Engine::fire_due(Snapshot& s) {
+    int next = step_ + 1 >= s.hi ? s.lo : step_ + 1;
+    double due = 1.0;
+    for (auto& t : s.tracks) {
+        TrackState& st = *t.st;
+        if (t.kind == MIDI && !t.audible && st.nheld) notes_off(t);  // muted while a note sounds
+        if (st.nheld && st.off_at >= 0) {  // a note with a length ends
+            if (count_ + frac_ >= st.off_at - 1e-9) notes_off(t);
+            else due = std::min(due, st.off_at - count_);
+        }
+        long lc, ln;
+        PatRT* pc = locate(s, t, step_, false, lc);
+        PatRT* pn = locate(s, t, next, true, ln);
+        double a = pc ? nudge_at(*pc, lc) : 0, b = 1 + (pn ? nudge_at(*pn, ln) : 0);
+        if (t.st->fired < count_) {
+            if (frac_ >= a) fire(s, t, false), t.st->fired = count_;
+            else due = std::min(due, a);
+        }
+        if (b < 1 && t.st->fired == count_) {
+            if (frac_ >= b) fire(s, t, true), t.st->fired = count_ + 1;
+            else due = std::min(due, b);
+        }
+        for (; st.repeats_left && count_ + frac_ >= st.repeat_at - 1e-9; st.repeats_left--) {
+            if (st.repeat_pat < t.pats.size() && !t.pats[st.repeat_pat].steps.empty()) {
+                auto& steps = t.pats[st.repeat_pat].steps;
+                hit(s, t, steps[st.repeat_idx % steps.size()]);
+            }
+            st.repeat_at += st.repeat_dt;
+        }
+        if (st.repeats_left) due = std::min(due, st.repeat_at - count_);
+    }
+    return due;
 }
 
 // Adds a voice into L/R over [a, b); clears v.s when the sample (or a choke fade) ends.
@@ -280,15 +568,24 @@ static void render_voice(Voice& v, double rate, float* L, float* R, int a, int b
     }
 }
 
+// Sample voices, or a synth track's instrument (its input is the silent buf[2..3]).
 static void render_voices(TrackRT& t, int a, int b) {
-    for (auto& v : t.st->voices) render_voice(v, t.rate, t.st->buf[0].data(), t.st->buf[1].data(), a, b);
+    TrackState& st = *t.st;
+    if (t.kind == SYNTH && !t.fx.empty()) {
+        const float* in[2] = {st.buf[2].data() + a, st.buf[3].data() + a};
+        float* out[2] = {st.buf[0].data() + a, st.buf[1].data() + a};
+        t.fx[0].fx->lib->desc->process(t.fx[0].fx->inst, in, out, b - a);
+        return;
+    }
+    for (auto& v : st.voices) render_voice(v, t.rate * v.rate, st.buf[0].data(), st.buf[1].data(), a, b);
 }
 
-// Runs a chain on st.buf[0..1]; returns pointers to the result channels.
-static void run_chain(std::vector<FxRT>& chain, TrackState& st, int n, float*& L, float*& R) {
+// Runs a chain (from `first`, after an instrument) on st.buf[0..1]; returns the result channels.
+static void run_chain(std::vector<FxRT>& chain, TrackState& st, int n, float*& L, float*& R, size_t first = 0) {
     float* src[2] = {st.buf[0].data(), st.buf[1].data()};
     float* dst[2] = {st.buf[2].data(), st.buf[3].data()};
-    for (auto& f : chain) {
+    for (size_t i = first; i < chain.size(); i++) {
+        auto& f = chain[i];
         if (f.bypass) continue;
         f.fx->lib->desc->process(f.fx->inst, src, dst, n);
         std::swap(src[0], dst[0]);
@@ -307,34 +604,21 @@ static float update_peak(std::atomic<float>& peak, const float* L, const float* 
 }
 
 void Engine::process_block(Snapshot& s, float* outL, float* outR, int n) {
+    if (s.playing) fire_due(s);  // hits at the block start restart their LFOs before modulation is computed
+    else
+        for (auto& t : s.tracks)
+            if (t.st->nheld) notes_off(t);  // stopped: no hanging notes
     update_mods(s, n);
-    for (auto& t : s.tracks) {
-        std::fill_n(t.st->buf[0].data(), n, 0.f);
-        std::fill_n(t.st->buf[1].data(), n, 0.f);
-    }
+    for (auto& t : s.tracks)
+        for (auto& b : t.st->buf) std::fill_n(b.data(), n, 0.f);
+    int block_frame = frame_;
 
     double step_len = sr * 60.0 / s.bpm / 4.0;
     for (int off = 0; off < n;) {
         int chunk = n - off;
         if (s.playing) {
-            // A hit of step k sounds at k + nudge (|nudge| <= 0.5), so only the
-            // current step and early hits of the next step can be due.
-            // Loop tracks count steps within the loop, free tracks since rewind.
-            int next = (step_ + 1) % s.loop_steps;
-            double due = 1.0;
-            for (auto& t : s.tracks) {
-                if (t.pattern.empty()) continue;
-                long cur = t.free ? free_ : step_, nxt = t.free ? free_ + 1 : next;
-                double a = nudge_at(t, cur), b = 1 + nudge_at(t, nxt);
-                if (t.st->fired < count_) {
-                    if (frac_ >= a) fire(s, t, cur), t.st->fired = count_;
-                    else due = std::min(due, a);
-                }
-                if (b < 1 && t.st->fired == count_) {
-                    if (frac_ >= b) fire(s, t, nxt), t.st->fired = count_ + 1;
-                    else due = std::min(due, b);
-                }
-            }
+            frame_ = block_frame + off;
+            double due = fire_due(s);
             chunk = std::min(chunk, std::max(1, (int)std::ceil((due - frac_) * step_len)));
         }
         for (auto& t : s.tracks) render_voices(t, off, off + chunk);
@@ -342,8 +626,7 @@ void Engine::process_block(Snapshot& s, float* outL, float* outR, int n) {
             frac_ += chunk / step_len;
             if (frac_ >= 1) {
                 frac_ = std::max(0.0, frac_ - 1);
-                step_ = (step_ + 1) % s.loop_steps;
-                if (step_ == 0) loop_restart_ = true;
+                if (++step_ >= s.hi) step_ = s.lo, loop_restart_ = true, loops_++;
                 free_++;
                 count_++;
             }
@@ -359,7 +642,7 @@ void Engine::process_block(Snapshot& s, float* outL, float* outR, int n) {
     std::fill_n(m.buf[1].data(), n, 0.f);
     for (auto& t : s.tracks) {
         float *L, *R;
-        run_chain(t.fx, *t.st, n, L, R);
+        run_chain(t.fx, *t.st, n, L, R, t.kind == SYNTH);
         float gl = t.st->gl, gr = t.st->gr;
         float dl = (t.gl - gl) / n, dr = (t.gr - gr) / n;
         for (int i = 0; i < n; i++) {
@@ -436,7 +719,7 @@ std::shared_ptr<Sample> Library::load_sample(const std::string& path, float sr, 
 
 // ---------------------------------------------------------------- runtime
 
-std::string Runtime::build_fx(const std::vector<FxModel>& in, std::vector<FxRT>& out,
+std::string Runtime::build_fx(const std::vector<FxModel>& in, double bpm, std::vector<FxRT>& out,
                               std::map<int, std::shared_ptr<FxInstance>>& keep) {
     for (auto& f : in) {
         auto it = lib_.plugins.find(f.plugin);
@@ -452,7 +735,9 @@ std::string Runtime::build_fx(const std::vector<FxModel>& in, std::vector<FxRT>&
         for (int i = 0; i < lib->desc->num_params; i++) {
             auto& p = lib->desc->params[i];
             auto v = f.params.find(p.id);
-            rt.params.push_back(std::clamp(v == f.params.end() ? p.def : v->second, p.min, p.max));
+            float x = v == f.params.end() ? p.def : v->second;
+            if (auto n = f.synced.find(p.id); n != f.synced.end()) rate_value(n->second, p.unit, bpm, x);
+            rt.params.push_back(std::clamp(x, p.min, p.max));
         }
         rt.mod.assign(rt.params.size(), 0.f);
         out.push_back(std::move(rt));
@@ -460,8 +745,9 @@ std::string Runtime::build_fx(const std::vector<FxModel>& in, std::vector<FxRT>&
     return "";
 }
 
-// Where a route's offset goes: a mod_* field in `s` (whose vectors are final), or null.
-static float* mod_slot(const Model& m, Snapshot& s, const ModTarget& t) {
+// A target's value in `s` (whose vectors are final): its LFO offset (mod_*), or with
+// `base` the set value itself (for locks); null if the target does not resolve.
+static float* param_slot(const Model& m, Snapshot& s, const ModTarget& t, bool base = false) {
     auto index = [](auto& v, int id) {
         for (size_t i = 0; i < v.size(); i++)
             if (v[i].id == id) return (int)i;
@@ -469,7 +755,7 @@ static float* mod_slot(const Model& m, Snapshot& s, const ModTarget& t) {
     };
     if (t.lfo) {
         int i = index(m.lfos, t.lfo);
-        if (i < 0) return nullptr;
+        if (i < 0 || base) return nullptr;
         auto& l = s.lfos[i];
         return t.param == "rate" ? &l.mod_rate : t.param == "depth" ? &l.mod_depth : t.param == "phase" ? &l.mod_phase : nullptr;
     }
@@ -489,19 +775,34 @@ static float* mod_slot(const Model& m, Snapshot& s, const ModTarget& t) {
         FxRT& f = (*rts)[j];
         int p = f.fx->lib->param_index(t.param);
         if (p < 0) return nullptr;
-        f.modulated = true;
-        return &f.mod[p];
+        f.modulated = true;  // applied every block
+        return base ? &f.params[p] : &f.mod[p];
     }
-    if (tr) return t.param == "gain" ? &tr->mod_gain : t.param == "pan" ? &tr->mod_pan : t.param == "pitch" ? &tr->mod_pitch : nullptr;
-    return t.param == "gain" ? &s.mod_master : nullptr;
+    if (tr) {
+        if (t.param == "gain") return base ? &tr->gain_db : &tr->mod_gain;
+        if (t.param == "pan") return base ? &tr->pan : &tr->mod_pan;
+        if (t.param == "pitch") return base ? &tr->pitch : &tr->mod_pitch;
+        return nullptr;
+    }
+    return t.param == "gain" ? (base ? &s.master_db : &s.mod_master) : nullptr;
 }
 
 std::string Runtime::sync(const Model& m) {
     auto s = std::make_unique<Snapshot>();
     s->bpm = std::clamp(m.bpm, 20.0, 999.0);
-    s->loop_steps = std::max(1, m.loop_bars) * STEPS_PER_BAR;
+    s->song = m.song_view;
+    s->cur = m.cur;
+    s->lo = s->song ? m.song_lo() * STEPS_PER_BAR : 0;
+    s->hi = (s->song ? m.song_hi() : m.bars()) * STEPS_PER_BAR;
+    for (auto& p : m.patterns) s->pat_len.push_back(p.bars * STEPS_PER_BAR);
+    for (size_t b = 0; b < m.song.size(); b++) {  // a run of one pattern starts its steps at its first bar
+        s->bar_pat.push_back(m.song[b]);
+        s->bar_run.push_back(b && m.song[b] >= 0 && m.song[b] == m.song[b - 1] ? s->bar_run[b - 1] : (int)b);
+    }
     s->playing = m.playing;
     s->rewind = m.rewind;
+    s->jump_seq = m.jump_seq;
+    s->jump_step = m.jump_step;
     s->master_db = m.master_db;
     s->master_gain = db2lin(m.master_db);
 
@@ -517,14 +818,22 @@ std::string Runtime::sync(const Model& m) {
         if (fresh) st = std::make_shared<TrackState>();
         rt.st = keep_tracks[t.id] = st;
 
+        rt.kind = t.kind == "synth" ? SYNTH : t.kind == "midi" ? MIDI : SAMPLE;
+        rt.channel = t.channel;
+        rt.root = t.root;
         std::string err;
-        if (!t.sample.empty()) {
+        if (rt.kind == SAMPLE && !t.sample.empty()) {
             rt.sample = lib_.load_sample(t.sample, engine.sr, err);
             if (!rt.sample) return err;
             keep_samples[t.sample] = rt.sample;
         }
-        rt.pattern = parse_pattern(t.pattern, err);
-        if (!err.empty()) return "track " + t.name + ": " + err;
+        for (size_t i = 0; i < m.patterns.size(); i++) {
+            PatRT pat;
+            pat.steps = parse_pattern(t.steps[i].pattern, err);
+            if (!err.empty()) return "track " + t.name + ": " + err;
+            for (float v : t.steps[i].nudge) pat.nudge.push_back(std::clamp(v, -50.f, 50.f) / 100.0f);
+            rt.pats.push_back(std::move(pat));
+        }
 
         rt.gain_db = t.gain_db;
         rt.pan = t.pan;
@@ -533,12 +842,12 @@ std::string Runtime::sync(const Model& m) {
         track_gains(rt);
         rt.choke = t.choke;
         rt.free = t.free;
-        for (float v : t.nudge) rt.nudge.push_back(std::clamp(v, -50.f, 50.f) / 100.0f);
         if (fresh) {  // start at the target gain instead of fading in
             st->gl = rt.gl;
             st->gr = rt.gr;
         }
-        if (auto e = build_fx(t.fx, rt.fx, keep_fx); !e.empty()) return e;
+        if (auto e = build_fx(t.fx, s->bpm, rt.fx, keep_fx); !e.empty()) return e;
+        if (rt.kind == SYNTH && (rt.fx.empty() || !rt.fx[0].fx->lib->desc->note_on)) return "track " + t.name + ": no instrument";
         s->tracks.push_back(std::move(rt));
     }
     if (!master_) {
@@ -548,7 +857,8 @@ std::string Runtime::sync(const Model& m) {
     s->master = master_;
     s->preview = preview_;
     s->preview_seq = preview_seq_;
-    if (auto e = build_fx(m.master_fx, s->master_fx, keep_fx); !e.empty()) return e;
+    s->preview_on = preview_on_;
+    if (auto e = build_fx(m.master_fx, s->bpm, s->master_fx, keep_fx); !e.empty()) return e;
 
     std::map<int, std::shared_ptr<LfoState>> keep_lfos;
     for (auto& l : m.lfos) {
@@ -562,13 +872,25 @@ std::string Runtime::sync(const Model& m) {
         rt.shape = parse_shape(l.shape);
         if (rt.shape < 0 || !parse_rate(l.rate, rt.sync, rt.rate)) return "lfo " + l.name + ": bad shape or rate";
         rt.reset = l.reset;
+        rt.oneshot = l.oneshot;
+        rt.uni = l.uni;
         rt.depth = l.depth;
         rt.phase = l.phase;
         s->lfos.push_back(rt);
     }
     for (size_t i = 0; i < m.lfos.size(); i++)
+        for (size_t j = 0; j < m.tracks.size(); j++)
+            if (m.lfos[i].trigger == m.tracks[j].id) s->tracks[j].triggers.push_back((int)i);
+    for (size_t i = 0; i < m.lfos.size(); i++)
         for (auto& r : m.lfos[i].routes)
-            if (float* acc = mod_slot(m, *s, r.target)) s->mods.push_back({(int)i, r.amount, acc, r.target.lfo != 0});
+            if (float* acc = param_slot(m, *s, r.target)) s->mods.push_back({(int)i, r.amount, acc, r.target.lfo != 0});
+    for (size_t j = 0; j < m.tracks.size(); j++)
+        for (size_t i = 0; i < m.patterns.size(); i++)
+            for (auto& l : m.tracks[j].steps[i].locks) {
+                Cond c;
+                float* base = param_slot(m, *s, l.target, true);
+                if (base && (l.cond.empty() || parse_cond(l.cond, c))) s->tracks[j].pats[i].locks.push_back({l.step, base, l.value, *base, c});
+            }
 
     // Dropped objects stay alive through the snapshots that still use them.
     tracks_ = std::move(keep_tracks);
@@ -585,6 +907,7 @@ std::string Runtime::preview(const std::string& path) {
     auto s = lib_.load_sample(path, engine.sr, err);
     if (!s) return err;
     preview_ = s;
+    preview_on_ = true;
     preview_seq_++;
     return "";
 }

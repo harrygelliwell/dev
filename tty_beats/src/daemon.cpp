@@ -11,6 +11,7 @@
 #include "util.h"
 
 #include <jack/jack.h>
+#include <jack/midiport.h>
 #include <sndfile.h>
 
 #include <algorithm>
@@ -30,15 +31,22 @@
 #include <sys/un.h>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
 using Args = std::vector<std::string>;
 
 static volatile std::sig_atomic_t g_quit = 0;
+static std::string g_root;  // project root: plugins/, samples/, macros.tb
 
 struct Error : std::runtime_error {
     using std::runtime_error::runtime_error;
+};
+
+// An effect name that two slots share.
+struct AmbiguousFx : Error {
+    using Error::Error;
 };
 
 // ---------------------------------------------------------------- helpers
@@ -46,26 +54,116 @@ struct Error : std::runtime_error {
 static const char* HELP = R"(commands (in the tbd window type them directly, from a shell prefix them with `tb`)
   several commands separated by ';' are applied atomically. Tracks are addressed by
   name or 1-based index. Numbers accept units (-6dB, 2k, 250ms) and relative forms (+=3, -=1.5).
-  Short forms: t = track, p = pattern, b = bar.  `help <word>` shows only matching entries.
+  Short forms: t = track, p = pattern, b = bar, s = step.  `help <word>` shows only matching
+  entries. A command may also start with a name: bass p x.x. / comp ratio 4 / wobble rate 1/8
+  (a track, an lfo, or an effect that exists only once).
 
 transport
   play | stop | pause | rewind      stop = pause + back to loop start
   tempo <bpm>
-  loop <bars>                       loop length, 16 steps per bar
+  loop <bars>                       pattern view: length of the pattern, 16 steps per bar.
+                                    song view: loop markers 1..<bars>
+  loop <from> <to>                  song loop markers: bars from..to, inclusive (any view).
+                                    The same bar twice switches the loop off: the song plays
+                                    from bar 1 to its last bar and starts over; the markers stay
+  jump <position>                   move the playhead inside the loop: a bar (5), bar.beat.16th
+                                    (5.3.1) or a time from the start (1:30, 45s)
   status [json]                     tempo, position, tracks, fx, peak meters
+
+patterns and song (a pattern = the steps of all tracks + its length; the song says which
+pattern plays in each bar, at most one per bar; a run of bars starts the pattern at its first bar)
+  view pattern|song                 pattern view: edit and loop the current pattern.
+                                    song view: play the song between the loop markers.
+                                    The window follows it: F1 pattern, F2 song, Tab toggles,
+                                    or a click on the title "tty_beats".
+                                    Mouse, pattern view: the squares next to the pattern name show all
+                                    patterns (click: switch), the name opens a menu. Click sets a step, right click clears it,
+                                    drag along a track paints, drag up/down changes the velocity.
+                                    Click a track's gain: mute, right click: solo, drag up/down: set it
+                                    (also the master gain, the tempo and the pattern length in the
+                                    header: there drag down to raise). Click its name:
+                                    menu for sample / instrument / MIDI channel; click an effect: bypass,
+                                    remove or replace it; the + behind the effects adds one. In a menu
+                                    type to filter, arrows/hover select, Enter/click choose, Esc closes.
+                                    Song view: the wheel scrolls the patterns, Ctrl/Alt/Shift+wheel or
+                                    Home/End the bars. Click sets the pattern of that row in a bar, right click
+                                    removes it, drag paints; drag the loop markers (▶ ◀) or the loop.
+                                    Keyboard: the console (log and command line) is folded at the start and
+                                    the keys drive a cursor; ^ opens and folds it. Below the grid the cursor
+                                    cell is explained (for a step every symbol of its text: ~10 microtiming,
+                                    {50%} chance, [4] repeats ...), the bottom line shows the last message or
+                                    the line being typed. PgUp/PgDn switch the pattern, Tab the view, in the
+                                    console too; Ctrl+PgUp/PgDn scroll its log; Alt+PgDn duplicates the pattern, Alt+PgUp removes it. Repeats show as braille dots
+                                    (denser = faster) and warmer colours. Arrows move the cursor, Shift+arrows far (8
+                                    steps, the effects as a group, 4 bars; Up/Down: the next section - tracks,
+                                    free tracks, LFOs, master - or 10 rows within one of 10 or more), Ctrl+arrows
+                                    select (steps of several tracks, or bars of one row), Ctrl+Shift whole blocks of 8 steps (Up/Down: one row).
+                                    The LFO rows have three cells (name, shape and rate, routes), each with a menu;
+                                    in a menu Right enters a submenu, Left goes back, Alt+Up/Down changes the
+                                    value under the selection (Shift: bigger steps), Enter types it.
+                                    Pattern view: the cursor visits the header (pattern, tempo, length), each
+                                    track (name, gain, steps, effects, +) and the master. Space sets / clears
+                                    the selected steps, 1-9 set their velocity, Backspace/Del clear them,
+                                    Alt+Up/Down add / remove repeats [n] of the hits, Alt+Left/Right move
+                                    their microtiming ~n by 1% (with Shift 10%). Alt+Up/Down on the other
+                                    fields: tempo (Shift 10), pattern, length (Shift 4), sample, MIDI channel,
+                                    gain (0.5 dB, Shift 5); not on synths and effects. Ctrl+Space plays from
+                                    the start / stops; in the song view it plays / pauses. Enter opens what a
+                                    click would: a menu on a name, effect (its params, then bypass, remove,
+                                    replace), LFO (its settings and routes) or the pattern; on a gain, tempo or length
+                                    a line for a value; on a step the lock menu (● = locked here, choose
+                                    one to type its value, off removes it, Del removes it too). Space on a
+                                    name mutes, on an effect bypasses it; Del on an effect removes it.
+                                    Song view: Space sets the cursor row's pattern in the selected bars (or
+                                    clears them if it is there), Backspace/Del clear them.
+  switch <pattern>                  edit this pattern (number or name); PgUp/PgDn
+  pattern                           list the patterns
+  pattern add [<name>]              (p add) new empty pattern, switch to it
+  pattern dup [<name>]              copy of the current pattern right behind it, switch to it
+  pattern rm <pattern>              also removes it from the song
+  pattern rename <pattern> <name>
+  song                              show the arrangement
+  song set <pattern> <from> [<to>]  place the pattern in the bars from..to (replaces what was there)
+  song rm <from> [<to>]             empty those bars
 
 tracks (sample tracks)
   track add [free] <name> <sample> [pattern]    free: see `track <track> free`
+  track add [free] <name> synth <instrument> [pattern]
+                                    a synth track: the instrument is its first effect,
+                                    its params work like effect params (lead poly cutoff 800)
+  track add [free] <name> midi <channel> [pattern]
+                                    sends its notes to MIDI out (channel 1..16)
   track rm <track>
   track <track> gain <dB>
   track <track> pan <-1..1>
   track <track> pitch <semitones>
   track <track> mute | unmute | solo | unsolo
-  track <track> pattern [<steps>]   no steps: show it. One char per 16th: . rest, x hit, X accent,
+  track <track> pattern [<steps>]   the steps in the current pattern; no steps: show them. One char per 16th: . rest, x hit, X accent,
                                     o ghost, 1-9 velocity; spaces and | ignored.
+                                    x[4] repeats the hit 4 times within the step
+                                    (2..128, x[4] = 64ths). Conditions: x{4} plays
+                                    every 4th time, x{25%} with 25% chance; after
+                                    [n] they apply to the repeat: x{50%}[8]{4}.
+                                    Notes: x:c3, chords x:c3,eb3,g3 (none = the root
+                                    note). A note sounds until the track's next one, or
+                                    for x:c3(2) steps, (0.3), (50%) or (120ms).
+                                    x~30 plays the step 30% of a 16th later (whole
+                                    numbers -50..50, added to nudge). All: x~-10{50%}[8]{4}
                                     The pattern repeats on its own length.
   track <track> bar <n> <steps>     replace bar n only (fills, variations); a shorter
                                     pattern is first unrolled to the loop length
+  track <track> step <pos> <step>   set steps; pos = bar.beat.16th (2.3.1) or the step
+                                    number, or a range: 1.2.3-2.1.1, 1.2.3-5 (the end
+                                    replaces the last parts, 1.2.5 = 1.3.1), 5-12.
+                                    e.g. step 2.3.1 X, step 5 x~20[2], step 1.1.1-4.4 .
+  track <track> step <pos> <param> <value> [{cond}]
+                                    parameter lock: from this step's hit until the
+                                    track's next hit the param has this value. Params
+                                    of the track (gain pan pitch) or its effects
+                                    (<effect> <param>). {4} / {20%} make it conditional.
+                                    e.g. kick step 20 gain -4, kick s 2.1.1 filter cutoff 800 {20%}
+  track <track> step <pos> <param> off      remove that lock (clear: all of the steps)
+  track <track> step <pos>          show the steps and their locks
   track <track> nudge [<v> ...]     microtiming per step in % of a 16th (-50..50),
                                     repeats on its own length; no values = off.
                                     Shuffle: nudge 0 25   (every 2nd 16th 25% late)
@@ -74,23 +172,37 @@ tracks (sample tracks)
   track <track> free [on|off]       free track: runs on its own pattern length and
                                     ignores the loop (real polyrhythms); stop/rewind
                                     restart it. All track commands work on free tracks.
-  track <track> sample <file>       relative paths are looked up in samples/
+  track <track> note <note>         root note, c4 by default: an x without a note plays
+                                    it; on sample tracks notes are pitches relative to it
+  track <track> synth <instrument>  make it a synth track, or change its instrument
+  track <track> midi <channel>      make it a MIDI track (channel 1..16)
+  track <track> sample <sample>     looked up in samples/ (or a file by its path); the extension
+                                    may be left out if only one file has that name. Samples are
+                                    shown relative to samples/. Makes it a sample track
   track <track> sample [list]       list samples (all files below samples/)
   track <track> rename <name>
   master gain <dB>
   samples [list]                    list samples (also: sample)
-  samples play <file>               audition a sample once, dry (also: sample play,
+  samples play <sample>             audition a sample once, dry (also: sample play,
                                     play sample)
+  samples stop                      stop the audition (also: sample stop, stop sample)
 
-insert effects (<chain> = track or 'master', <slot> = 1-based index or plugin name)
-  fx <chain> add <plugin> [param=value ...]
-  fx <chain> rm <slot>
-  fx <chain> move <slot> <new-slot>
-  fx <chain> clear
-  fx <chain> <slot> set <param> <value> [<param> <value> ...]   (or param=value)
-  fx <chain> <slot> bypass [on|off]
+insert effects (<effect> = plugin name or position 1, 2, ...)
+  track <track> fx                  list the track's effects
+  track <track> fx add <plugin> [param=value ...]
+  track <track> fx rm <effect>
+  track <track> fx move <effect> <position>
+  track <track> fx clear
+  track <track> fx <effect>         params: current value, range, default
+  track <track> fx <effect> <param> <value> [<param> <value> ...]   (or param=value)
+                                    time/rate params that list "or a note value" also
+                                    take 1/8 1/4d 1/8t (follows the tempo) or 0.5hz
+  track <track> fx <effect> bypass [on|off]
+  master fx ...                     the same for the master; short form: fx <track> ...
+                                    `fx` may be left out: track bass filter cutoff 800
+                                    (not for the gain plugin, gain is the track's gain)
 
-lfos (modulation: the target swings +-amount around its set value, clamped to its range)
+lfos (modulation: target = set value + lfo output * amount, clamped to its range)
   lfo add <name> [shape] [rate]     defaults: sine 1/4
   lfo rm <lfo>
   lfo <lfo> shape <shape>           sine tri saw sawdown square random (sample & hold)
@@ -100,12 +212,18 @@ lfos (modulation: the target swings +-amount around its set value, clamped to it
   lfo <lfo> depth <0..1>            scales all of the LFO's routes
   lfo <lfo> phase <0..360>          phase offset in degrees
   lfo <lfo> reset on|off            restart at every loop start
+  lfo <lfo> trigger <track>|off     restart on every hit of that track (muted tracks
+                                    trigger too, so a silent track can be a trigger)
+  lfo <lfo> oneshot on|off          one cycle per restart, then hold the end value
+  lfo <lfo> polarity uni|bi         output 0..1 instead of -1..1
+                                    trigger + oneshot + uni = sidechain ducking, see the
+                                    macro `track <src> sidechain <dst>` in macros.tb
   lfo <lfo> to <target> <amount>    route (again = change amount); amount in the
                                     target's units. Several LFOs on one target add up.
-                                    targets: <track>.gain|pan|pitch  <track>.<fx>.<param>
-                                    master.gain  master.<fx>.<param>
-                                    <lfo>.rate (amount in octaves)|depth|phase
-                                    <fx> = plugin name or slot number
+                                    targets: <track> gain|pan|pitch, <track> <effect> <param>,
+                                    master gain, master <effect> <param>,
+                                    <lfo> rate (amount in octaves)|depth|phase
+                                    e.g. lfo wobble to bass filter cutoff 1500
   lfo <lfo> unmap <target>|all
 
 plugins (sources in plugins/<name>.cpp, interface in include/tb_plugin.h)
@@ -115,49 +233,231 @@ plugins (sources in plugins/<name>.cpp, interface in include/tb_plugin.h)
 
 project
   undo | redo
-  save [file]                       project file is a script of these commands
-  load <file>
+  save [project]                    project file is a script of these commands
+  load <project>
   render <file.wav> [bars]          offline render of the current project, prints peak/rms
   quit                              stop tbd
 )";
 
-// Help entries (a command line plus its indented continuation lines) that
-// mention `word`; a matching section title selects the whole section.
-static std::string help_for(std::string word) {
-    auto lower = [](std::string s) {
-        std::transform(s.begin(), s.end(), s.begin(), ::tolower);
-        return s;
-    };
-    struct Entry {
-        std::string section, text;
-    };
-    std::vector<Entry> entries;
+static std::string lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+    return s;
+}
+
+// A help entry: a command line plus its indented continuation lines.
+struct HelpEntry {
+    std::string section, text;
+};
+
+// ---------------------------------------------------------------- macros
+//
+// macros.tb: "macro <pattern>" ... "end". The pattern reads like a help line:
+// literal words, <name> binds a word, [name=default] is optional. Body lines are
+// commands with $name substituted; a leading - ignores that command's error.
+// '#' lines right before a macro describe it.
+
+struct Macro {
+    Args pattern;
+    std::vector<std::string> body;
+    std::string doc;
+};
+
+static std::vector<Macro> g_macros;
+static std::string g_macro_help;  // help entries of all macros
+
+// Top-level command words; names of tracks and LFOs may not be one of them.
+static const Args COMMANDS = {"synth", "midi", "status", "help", "quit", "play", "stop", "pause", "rewind", "tempo", "loop", "jump", "view", "switch", "pattern", "song", "master",
+                              "track", "t", "lfo", "fx", "plugin", "samples", "sample", "undo", "redo", "save",
+                              "load", "render"};
+
+static std::string trim(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
+    return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+}
+
+// (Re)reads macros.tb if it changed. Returns an error, "" if fine; on error the old macros stay.
+static std::string load_macros() {
+    static long seen = -1;
+    std::string path = g_root + "/macros.tb";
+    struct stat st;
+    long mtime = stat(path.c_str(), &st) == 0 ? st.st_mtim.tv_sec * 1000000000L + st.st_mtim.tv_nsec : 0;
+    if (mtime == seen) return "";
+    seen = mtime;
+    std::vector<Macro> macros;
+    std::string doc, help;
+    bool open = false;
+    std::ifstream f(path);
+    int n = 0;
+    for (std::string raw; std::getline(f, raw);) {
+        n++;
+        std::string line = trim(raw);
+        auto err = [&](const std::string& what) { return "macros.tb:" + std::to_string(n) + ": " + what; };
+        if (line.empty()) {
+            if (!open) doc.clear();  // a description belongs to the macro right below it
+        } else if (line[0] == '#') {
+            if (!open) doc += (doc.empty() ? "" : " ") + trim(line.substr(1));
+        } else if (line.starts_with("macro ")) {
+            if (open) return err("missing 'end'");
+            Macro m;
+            std::istringstream words(line.substr(6));
+            for (std::string w; words >> w;) m.pattern.push_back(w);
+            m.doc = std::exchange(doc, "");
+            macros.push_back(m);
+            open = true;
+        } else if (line == "end") {
+            if (!open) return err("'end' without 'macro'");
+            open = false;
+        } else if (open) {
+            macros.back().body.push_back(line);
+        } else {
+            return err("command outside a macro");
+        }
+    }
+    if (open) return "macros.tb: missing 'end'";
+    for (auto& m : macros) {
+        std::string head = " ";
+        for (auto& w : m.pattern) head += " " + w;
+        help += head + "\n" + (m.doc.empty() ? "" : "                                    " + m.doc + "\n");
+    }
+    g_macros = macros;
+    g_macro_help = help;
+    return "";
+}
+
+// The macro matching `a` best (most literal words), binding its placeholders into `vars`.
+static const Macro* match_macro(const Args& a, std::map<std::string, std::string>& vars) {
+    const Macro* best = nullptr;
+    int best_hits = -1;
+    for (auto& m : g_macros) {
+        std::map<std::string, std::string> v;
+        size_t j = 0;
+        int hits = 0;
+        bool ok = true;
+        for (auto& w : m.pattern) {
+            if (w[0] == '<') {
+                if (j >= a.size()) ok = false;
+                else v[w.substr(1, w.find(':') == std::string::npos ? w.size() - 2 : w.find(':') - 1)] = a[j++];
+            } else if (w[0] == '[') {
+                std::string spec = w.substr(1, w.size() - 2);
+                size_t eq = spec.find('=');
+                v[spec.substr(0, eq)] = j < a.size() ? a[j++] : eq == std::string::npos ? "" : spec.substr(eq + 1);
+            } else if (j < a.size() && a[j] == w) {
+                j++, hits++;
+            } else {
+                ok = false;
+            }
+            if (!ok) break;
+        }
+        if (ok && j == a.size() && hits > best_hits) best = &m, best_hits = hits, vars = v;
+    }
+    return best;
+}
+
+// $name -> its value; names are letters and digits, so $src_$dst works.
+static std::string substitute(const std::string& line, const std::map<std::string, std::string>& vars) {
+    std::string out;
+    for (size_t i = 0; i < line.size(); i++) {
+        if (line[i] != '$') {
+            out += line[i];
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < line.size() && isalnum((unsigned char)line[j])) j++;
+        auto it = vars.find(line.substr(i + 1, j - i - 1));
+        if (it == vars.end()) throw Error("macro uses unknown $" + line.substr(i + 1, j - i - 1));
+        out += it->second;
+        i = j - 1;
+    }
+    return out;
+}
+
+static std::vector<HelpEntry> help_entries() {
+    std::vector<HelpEntry> entries;
     std::string section;
-    std::istringstream in(HELP);
+    std::istringstream in(std::string(HELP) + "\nmacros (macros.tb)\n" + g_macro_help);
     for (std::string line; std::getline(in, line);) {
         if (line.empty()) continue;
         if (line[0] != ' ') section = line;
         else if (line.starts_with("    ") && !entries.empty()) entries.back().text += line + "\n";
         else entries.push_back({section, line + "\n"});
     }
+    return entries;
+}
+
+// Entries that mention `word`; a matching section title selects the whole section.
+static std::string help_for(std::string word) {
     word = lower(word);
     std::string out;
-    for (auto& e : entries)
+    for (auto& e : help_entries())
         if (lower(e.section + e.text).find(word) != std::string::npos) out += e.text;
     return out.empty() ? "no help for '" + word + "'\n" : out;
 }
 
-// Pattern chars that are steps (spaces and | only structure the text).
-static std::string steps_of(const std::string& p) {
-    std::string s;
-    for (char c : p)
-        if (c != ' ' && c != '|') s += c;
-    return s;
+// Words of a help entry's command, each a list of alternatives ("mute | unmute", "<track>|off").
+static std::vector<Args> command_words(const HelpEntry& e) {
+    std::string cmd = e.text.substr(2, e.text.find('\n') - 2);
+    cmd = cmd.substr(0, cmd.find("  "));
+    std::vector<Args> words;
+    std::istringstream in(cmd);
+    for (std::string w; in >> w;) {
+        if (w == "|" && in >> w && !words.empty()) {
+            words.back().push_back(w);
+            continue;
+        }
+        Args alts;
+        for (size_t s = 0, e; s <= w.size(); s = e + 1) {
+            e = w.find('|', s);
+            if (e == std::string::npos) e = w.size();
+            alts.push_back(w.substr(s, e - s));
+        }
+        words.push_back(alts);
+    }
+    return words;
 }
 
-static std::string group_bars(const std::string& steps) {
+static bool is_placeholder(const std::string& w) { return !w.empty() && (w[0] == '<' || w[0] == '['); }
+
+// "<dst:track>" -> "track", "[shape]" -> "shape", "[db=-10]" -> "db"
+static std::string kind_of(const std::string& w) {
+    std::string k = w.substr(1, w.size() - 2);
+    k = k.substr(0, k.find('='));
+    size_t colon = k.find(':');
+    return colon == std::string::npos ? k : k.substr(colon + 1);
+}
+
+static bool is_int(const std::string& s);
+
+// "2.3.1" or "5", or a range "1.2.3-2.1.1", "1.2.3-5", "5-12": steps first..last, 1-based,
+// inclusive. A range's end replaces the start's last parts; overflowing parts carry (1.2.5 = 1.3.1).
+static bool parse_steps(const std::string& s, int& first, int& last) {
+    auto parts = [](const std::string& x, std::vector<int>& v) {
+        v.clear();
+        std::istringstream in(x);
+        for (std::string p; std::getline(in, p, '.');) {
+            if (p.empty() || !is_int(p)) return false;
+            v.push_back(std::stoi(p));
+        }
+        return !v.empty() && v.size() <= 3;
+    };
+    auto index = [](const std::vector<int>& v) {
+        return v.size() == 1 ? v[0] : (v[0] - 1) * STEPS_PER_BAR + (v[1] - 1) * 4 + v[2];
+    };
+    size_t dash = s.find('-');
+    std::vector<int> a, b;
+    if (!parts(s.substr(0, dash), a) || a.size() == 2) return false;
+    if (a.size() == 3 && (a[1] < 1 || a[1] > 4 || a[2] < 1 || a[2] > 4)) return false;
+    first = last = index(a);
+    if (dash != std::string::npos) {
+        if (!parts(s.substr(dash + 1), b) || b.size() > a.size()) return false;
+        std::copy(b.begin(), b.end(), a.end() - b.size());
+        last = index(a);
+    }
+    return first >= 1 && last >= first;
+}
+
+static std::string group_bars(const std::vector<std::string>& steps) {
     std::string s;
-    for (size_t i = 0; i < steps.size(); i++) s += (i && i % STEPS_PER_BAR == 0 ? " " : "") + std::string(1, steps[i]);
+    for (size_t i = 0; i < steps.size(); i++) s += (i && i % STEPS_PER_BAR == 0 ? " " : "") + steps[i];
     return s;
 }
 
@@ -177,6 +477,17 @@ static std::string json_str(const std::string& s) {
 static std::string quote(const std::string& s) {
     if (!s.empty() && s.find_first_of(" \t\"';#") == std::string::npos) return s;
     return "\"" + s + "\"";
+}
+
+static double value(const std::string& in, double cur);
+
+static bool is_number(const std::string& s) {
+    try {
+        value(s, 0);
+        return true;
+    } catch (Error&) {
+        return false;
+    }
 }
 
 static bool is_int(const std::string& s) {
@@ -243,8 +554,6 @@ static std::vector<Args> tokenize(const std::string& text) {
 
 // ---------------------------------------------------------------- plugins
 
-static std::string g_root;
-
 static std::string plugin_src(const std::string& name) { return g_root + "/plugins/" + name + ".cpp"; }
 
 // Compiles (if needed) and loads plugins/<name>.cpp. Versioned file names
@@ -253,9 +562,12 @@ static std::string plugin_src(const std::string& name) { return g_root + "/plugi
 static std::string load_plugin(Library& lib, const std::string& name, std::string& log) {
     std::string src = plugin_src(name);
     if (!fs::exists(src)) return "no such plugin source: plugins/" + name + ".cpp";
-    struct stat stt;
-    stat(src.c_str(), &stt);
-    long version = stt.st_mtim.tv_sec * 1000000000L + stt.st_mtim.tv_nsec;
+    auto mtime = [](const std::string& f) {
+        struct stat st;
+        stat(f.c_str(), &st);
+        return st.st_mtim.tv_sec * 1000000000L + st.st_mtim.tv_nsec;
+    };
+    long version = std::max(mtime(src), mtime(g_root + "/include/tb_plugin.h"));  // the header changes the ABI
     auto cur = lib.plugins.find(name);
     if (cur != lib.plugins.end() && cur->second->version == version) {
         log = "up to date";
@@ -325,8 +637,9 @@ public:
     bool request(const std::string& cwd, const Args& argv, std::string& reply) {
         cwd_ = cwd;
         std::ostringstream out;
+        if (auto err = load_macros(); !err.empty()) out << "warning: " << err << " (old macros kept)\n";
         Model backup = model_;
-        edited_ = transport_ = false;
+        edited_ = transport_ = changed_ = clean_ = false;
         try {
             std::vector<Args> cmds;
             if (argv.size() == 1 && argv[0].find_first_of(" \t;\n") != std::string::npos)
@@ -335,9 +648,28 @@ public:
                 cmds.push_back(argv);
             if (cmds.empty()) cmds.push_back({"status"});
             for (auto& c : cmds) run(c, out);
-            if (edited_)  // routes to removed tracks, fx or LFOs go with them
-                for (auto& l : model_.lfos)
+            if (edited_) {
+                // routes to removed tracks, fx or LFOs go with them
+                for (auto& l : model_.lfos) {
                     std::erase_if(l.routes, [&](auto& r) { return target_name(model_, r.target).empty(); });
+                    if (l.trigger && trigger_name(l).empty()) l.trigger = 0;
+                }
+                for (auto& t : model_.tracks)
+                    for (auto& st : t.steps)
+                        std::erase_if(st.locks, [&](auto& l) { return target_name(model_, l.target).empty(); });
+                // note values shown in ms/Hz follow the tempo
+                auto refresh = [&](std::vector<FxModel>& c) {
+                    for (auto& f : c)
+                        for (auto& [k, note] : f.synced) {
+                            auto& pl = plugin(f.plugin);
+                            auto& p = pl.desc->params[pl.param_index(k)];
+                            rate_value(lower(note), p.unit, model_.bpm, f.params[k]);
+                            f.params[k] = std::clamp(f.params[k], p.min, p.max);
+                        }
+                };
+                refresh(model_.master_fx);
+                for (auto& t : model_.tracks) refresh(t.fx);
+            }
             if (edited_ || transport_) {
                 auto err = rt_->sync(model_);
                 if (!err.empty()) throw Error(err);
@@ -347,6 +679,8 @@ public:
                 if (undo_.size() > 200) undo_.erase(undo_.begin());
                 redo_.clear();
             }
+            if (clean_) dirty_ = false;
+            else if (edited_ || changed_) dirty_ = true;
         } catch (std::exception& e) {
             model_ = backup;
             reply = std::string("error: ") + e.what() + "\n";
@@ -370,19 +704,38 @@ private:
         throw Error("no track '" + ref + "'");
     }
 
+    // A track's steps in the current pattern.
+    TrackSteps& cur(TrackModel& t) { return t.steps[model_.cur]; }
+    const TrackSteps& cur(const TrackModel& t) const { return t.steps[model_.cur]; }
+
     std::vector<FxModel>& chain(const std::string& ref) {
         return ref == "master" ? model_.master_fx : track(ref).fx;
     }
 
-    static size_t slot(std::vector<FxModel>& c, const std::string& ref) {
+    // Index of an effect given by position (1-based) or plugin name; a name that two slots share is an error.
+    static size_t effect(std::vector<FxModel>& c, const std::string& ref) {
         if (is_int(ref)) {
             size_t i = std::stoul(ref);
-            if (i < 1 || i > c.size()) throw Error("no fx slot " + ref);
+            if (i < 1 || i > c.size()) throw Error("no effect at position " + ref);
             return i - 1;
         }
+        std::string slots;
+        size_t first = 0;
+        int hits = 0;
         for (size_t i = 0; i < c.size(); i++)
-            if (c[i].plugin == ref) return i;
-        throw Error("no fx '" + ref + "' in chain");
+            if (c[i].plugin == ref) {
+                if (!hits++) first = i;
+                slots += (slots.empty() ? "" : ", ") + std::to_string(i + 1);
+            }
+        if (!hits) throw Error("no effect '" + ref + "' there");
+        if (hits > 1) throw AmbiguousFx("'" + ref + "' is in slots " + slots + ": use the slot number");
+        return first;
+    }
+
+    // Whether `ref` names a slot of the chain (an ambiguous name still does).
+    static bool has_effect(const std::vector<FxModel>& c, const std::string& ref) {
+        if (is_int(ref)) return std::stoul(ref) >= 1 && std::stoul(ref) <= c.size();
+        return std::any_of(c.begin(), c.end(), [&](auto& f) { return f.plugin == ref; });
     }
 
     PluginLib& plugin(const std::string& name) {
@@ -396,21 +749,128 @@ private:
         return a[i];
     }
 
+    // A sample as the project keeps it: files below samples/ by their name relative to it (the only place samples
+    // are searched; "kick" finds kick.wav if no other kick.* exists). A file given by its own path (absolute, or
+    // relative to where the command comes from) is kept as that path.
     std::string sample_path(const std::string& p) {
         if (p.empty()) return p;
-        if (fs::exists(lib_.resolve(p))) return p;
-        fs::path c = fs::path(cwd_) / p;
-        if (fs::exists(c)) return fs::canonical(c);
-        throw Error("sample not found: " + p);
+        fs::path samples = fs::path(g_root) / "samples", found;
+        std::vector<fs::path> tries;
+        if (p[0] == '/') {
+            tries = {p};
+        } else {
+            std::error_code ec;
+            tries = {samples / p, fs::weakly_canonical(cwd_, ec) / p};
+        }
+        for (auto& t : tries)
+            if (fs::is_regular_file(t)) {
+                found = t.lexically_normal();
+                break;
+            }
+        if (found.empty() && p[0] != '/') {  // without the extension
+            Args hits;
+            for (auto& f : sample_files())
+                if (fs::path(f).replace_extension() == p) hits.push_back(f);
+            if (hits.size() > 1) {
+                std::string list;
+                for (auto& h : hits) list += (list.empty() ? "" : ", ") + h;
+                throw Error("'" + p + "' is ambiguous: " + list);
+            }
+            if (hits.size() == 1) found = (samples / hits[0]).lexically_normal();
+        }
+        if (found.empty()) throw Error("sample not found: " + p);
+        fs::path rel = found.lexically_relative(samples);
+        return !rel.empty() && *rel.begin() != ".." ? rel.string() : found.string();
+    }
+
+    // A sample's name for display: without the extension when no other sample file has the same name.
+    static std::string sample_label(const std::string& path, const Args& files = sample_files()) {
+        fs::path stem = fs::path(path).replace_extension();
+        if (std::find(files.begin(), files.end(), path) == files.end()) return fs::path(path).filename().string();  // not in samples/
+        int same = (int)std::count_if(files.begin(), files.end(), [&](auto& f) { return fs::path(f).replace_extension() == stem; });
+        return same == 1 ? stem.string() : path;
     }
 
     std::string out_path(const std::string& p) { return p[0] == '/' ? p : cwd_ + "/" + p; }
 
+    // A project file: the path as typed (relative to where the command comes from), else relative to
+    // the project root, else a name in projects/ ("song" or "song.tb"). The names `load` lists work from anywhere.
+    std::string project_path(const std::string& p) {
+        for (auto& c : {out_path(p), g_root + "/" + p, g_root + "/projects/" + p, g_root + "/projects/" + p + ".tb"})
+            if (fs::is_regular_file(c)) return c;
+        throw Error("cannot read " + out_path(p));
+    }
+
+    // A new effect (or with `instrument`, an instrument) with default params.
+    FxModel new_fx(const std::string& name, bool instrument) {
+        PluginLib& pl = plugin(name);
+        if (instrument != (pl.desc->note_on != nullptr))
+            throw Error(name + (instrument ? " is an effect, not an instrument" : " is an instrument: track <track> synth " + name));
+        FxModel f;
+        f.plugin = name;
+        for (int i = 0; i < pl.desc->num_params; i++) f.params[pl.desc->params[i].id] = pl.desc->params[i].def;
+        f.id = model_.next_id++;
+        return f;
+    }
+
+    static int midi_channel(const std::string& s) {
+        if (!is_int(s) || std::stoi(s) < 1 || std::stoi(s) > 16) throw Error("bad MIDI channel '" + s + "' (1..16)");
+        return std::stoi(s);
+    }
+
+    // Leaving synth drops the instrument.
+    void set_kind(TrackModel& t, const std::string& kind) {
+        if (t.kind == "synth" && kind != "synth" && !t.fx.empty()) t.fx.erase(t.fx.begin());
+        t.kind = kind;
+    }
+
+    bool has_instrument(const std::string& where) {
+        if (where == "master") return false;
+        TrackModel& t = track(where);
+        return t.kind == "synth" && !t.fx.empty();
+    }
+
+    // A target of track t without the track's name: "gain", "filter cutoff".
+    std::string lock_name(const TrackModel& t, const ModTarget& target) {
+        return target_name(model_, target).substr(t.name.size() + 1);
+    }
+
+    std::string lock_line(const TrackModel& t, const Lock& l) {
+        return "lock " + lock_name(t, l.target) + " " + fmt(l.value) + (l.cond.empty() ? "" : " {" + l.cond + "}");
+    }
+
+    // Range and set value of a track or effect param.
+    std::tuple<float, float, float> target_range(const ModTarget& target) {
+        for (auto& t : model_.tracks) {
+            if (t.id != target.track) continue;
+            if (target.param == "pan" && !target.fx) return {-1.f, 1.f, t.pan};
+            if (target.param == "pitch" && !target.fx) return {-48.f, 48.f, t.pitch};
+            if (!target.fx) return {-96.f, 24.f, t.gain_db};
+            for (auto& f : t.fx)
+                if (f.id == target.fx) {
+                    auto& pl = plugin(f.plugin);
+                    auto& p = pl.desc->params[pl.param_index(target.param)];
+                    return {p.min, p.max, f.params.count(p.id) ? f.params.at(p.id) : p.def};
+                }
+        }
+        throw Error("unknown target");
+    }
+
+    // The pattern as steps; a loop track's is unrolled to (at least) the loop length.
+    std::vector<std::string> unrolled(const TrackModel& t) {
+        auto p = pattern_steps(cur(t).pattern);
+        if (p.empty()) p = {"."};
+        if (t.free) return p;
+        std::vector<std::string> full;
+        for (size_t i = 0; i < std::max<size_t>(p.size(), model_.bars() * STEPS_PER_BAR); i++) full.push_back(p[i % p.size()]);
+        return full;
+    }
+
     // Valid and not used by another track or LFO (they share one namespace in target paths).
     void check_name(const std::string& n) {
-        if (n.empty() || n == "master" || n == "free" || is_int(n) ||
+        if (n.empty() || n == "free" || std::find(COMMANDS.begin(), COMMANDS.end(), n) != COMMANDS.end() || is_int(n) ||
             !std::all_of(n.begin(), n.end(), [](char c) { return isalnum(c) || c == '_' || c == '-'; }))
-            throw Error("bad name '" + n + "' (letters, digits, _ and -; not purely numeric; master and free are reserved)");
+            throw Error("bad name '" + n + "' (letters, digits, _ and -; not purely numeric, no command name)");
         for (auto& t : model_.tracks)
             if (strcasecmp(t.name.c_str(), n.c_str()) == 0) throw Error("name '" + n + "' is taken by a track");
         for (auto& l : model_.lfos)
@@ -423,20 +883,213 @@ private:
         throw Error("no lfo '" + ref + "'");
     }
 
-    // "bass.filter.cutoff", "kick.gain", "master.comp.ratio", "wobble.rate"
-    ModTarget parse_target(const std::string& path) {
-        Args p;
-        for (size_t s = 0, e; s <= path.size(); s = e + 1) {
-            e = path.find('.', s);
-            if (e == std::string::npos) e = path.size();
-            p.push_back(path.substr(s, e - s));
+    // Every modulation target with its range.
+    std::vector<std::pair<std::string, std::string>> all_targets() {
+        std::vector<std::pair<std::string, std::string>> r;
+        auto add = [&](ModTarget t, const std::string& now, const std::string& info) {
+            r.emplace_back(target_name(model_, t), "now " + now + " · " + info);
+        };
+        auto add_fx = [&](int track, const std::vector<FxModel>& c) {
+            for (auto& f : c)
+                if (auto it = lib_.plugins.find(f.plugin); it != lib_.plugins.end())
+                    for (int i = 0; i < it->second->desc->num_params; i++) {
+                        auto& p = it->second->desc->params[i];
+                        auto v = f.params.find(p.id);
+                        add({track, 0, f.id, p.id}, fmt(v == f.params.end() ? p.def : v->second), range(p));
+                    }
+        };
+        add({0, 0, 0, "gain"}, fmt(model_.master_db, 1), "dB");
+        add_fx(0, model_.master_fx);
+        for (auto& t : model_.tracks) {
+            add({t.id, 0, 0, "gain"}, fmt(t.gain_db, 1), "dB");
+            add({t.id, 0, 0, "pan"}, fmt(t.pan), "-1..1");
+            add({t.id, 0, 0, "pitch"}, fmt(t.pitch), "semitones");
+            add_fx(t.id, t.fx);
         }
-        if (p.size() < 2 || p.size() > 3) throw Error("bad target '" + path + "' (see: help lfo)");
+        for (auto& l : model_.lfos) {
+            add({0, l.id, 0, "rate"}, l.rate, "octaves");
+            add({0, l.id, 0, "depth"}, fmt(l.depth), "0..1");
+            add({0, l.id, 0, "phase"}, fmt(l.phase), "degrees");
+        }
+        return r;
+    }
+
+    // ------------------------------------------------ hints: what may come next
+
+    using Items = std::vector<std::pair<std::string, std::string>>;  // word, what it is
+
+    static std::string format(const Items& items) {
+        size_t w = 0;
+        for (auto& [name, info] : items) w = std::max(w, name.size());
+        std::string out;
+        for (auto& [name, info] : items)
+            out += "  " + name + (info.empty() ? "" : std::string(w - name.size() + 2, ' ') + info) + "\n";
+        return out;
+    }
+
+    // "slot 2: delay" for the effect `word` (a name or position) of a track or the master.
+    std::string slot_info(const std::string& owner, const std::string& word) {
+        try {
+            auto& c = chain(owner);
+            size_t i = effect(c, word);
+            return "slot " + std::to_string(i + 1) + ": " + c[i].plugin;
+        } catch (Error&) {
+            return "effect";
+        }
+    }
+
+    std::string plugin_at(const std::string& owner, const std::string& word) {
+        auto& c = chain(owner);
+        return c[effect(c, word)].plugin;
+    }
+
+    // A target's words with the effect called as target_name() writes it: `bass fx 4 cutoff` and
+    // `bass 4 cutoff` become `bass drive cutoff`. Words that do not resolve stay as they are.
+    Args canonical_target(Args w) {
+        if (w.size() > 1 && w[1] == "fx") w.erase(w.begin() + 1);
+        if (w.size() > 1)
+            try {
+                auto& c = chain(w[0]);
+                if (has_effect(c, w[1])) w[1] = fx_name(c, effect(c, w[1]));
+            } catch (Error&) {
+            }
+        return w;
+    }
+
+    // The next word of a modulation target after `prefix`: an owner, effect, or param with its range.
+    Items target_next(const Args& prefix) {
+        Items r;
+        for (auto& [name, info] : all_targets()) {
+            Args w;
+            std::istringstream in(name);
+            for (std::string x; in >> x;) w.push_back(x);
+            if (w.size() <= prefix.size()) continue;
+            bool ok = true;
+            for (size_t i = 0; i < prefix.size(); i++) ok = ok && lower(w[i]) == lower(prefix[i]);
+            if (!ok) continue;
+            std::string what = w.size() == prefix.size() + 1 ? info : !prefix.empty() ? slot_info(prefix[0], w[prefix.size()]) : w[0] == "master" ? "master" : std::any_of(model_.lfos.begin(), model_.lfos.end(), [&](auto& l) { return l.name == w[0]; }) ? "lfo" : "track";
+            std::string word = w[prefix.size()];
+            if (what.starts_with("slot ")) word = plugin_at(prefix[0], word) + "(" + what.substr(5, what.find(':') - 5) + ")";  // shown with its slot; typed without the brackets
+            if (std::none_of(r.begin(), r.end(), [&](auto& x) { return x.first == word; })) r.emplace_back(word, what);
+        }
+        return r;
+    }
+
+    // Current values of a placeholder kind; empty if it has no fixed list. `typed` and the
+    // entry's `words` give context, e.g. the track whose effects an <effect> lists.
+    Items values(const std::string& kind, const Args& typed, const std::vector<Args>& words) {
+        Items r;
+        if (kind == "track")
+            for (auto& t : model_.tracks) r.emplace_back(t.name, t.free ? "free track" : "track");
+        else if (kind == "lfo")
+            for (auto& l : model_.lfos) r.emplace_back(l.name, "lfo " + l.shape + " " + l.rate);
+        else if (kind == "pattern")
+            for (size_t i = 0; i < model_.patterns.size(); i++)
+                r.emplace_back(model_.patterns[i].name, "pattern " + std::to_string(i + 1) + ", " + std::to_string(model_.patterns[i].bars) + " bars");
+        else if (kind == "plugin" || kind == "instrument") {
+            for (auto& [n, pl] : lib_.plugins)
+                if (kind == "plugin" || pl->desc->note_on) r.emplace_back(n, pl->desc->description);
+        }
+        else if (kind == "shape")
+            for (auto* n : {"sine", "tri", "saw", "sawdown", "square", "random"}) r.emplace_back(n, "");
+        else if (kind == "sample" || kind == "project") {
+            std::ostringstream list;
+            if (kind == "sample") list_samples(list);
+            else if (fs::is_directory(g_root + "/projects"))
+                for (auto& e : fs::directory_iterator(g_root + "/projects")) list << "projects/" << e.path().filename().string() << "\n";
+            std::istringstream in(list.str());
+            for (std::string l; std::getline(in, l);) r.emplace_back(l, "");
+        } else if (kind == "target")
+            r = target_next({});
+        else if (kind == "effect")
+            for (size_t i = 0; i < words.size() && i < typed.size(); i++)
+                if (is_placeholder(words[i][0]) && kind_of(words[i][0]) == "track") try {
+                    for (auto& f : chain(typed[i])) r.emplace_back(f.plugin, "effect");
+                } catch (Error&) {
+                }
+        return r;
+    }
+
+    // Help for what may follow the typed words: the matching help entries, and for a
+    // placeholder with a list (<track>, <effect>, <target>, ...) its current values.
+    std::string hint_for(const Args& a) {
+        auto entries = help_entries();
+        for (size_t k = a.size(); k > 0; k--) {
+            std::vector<std::pair<const HelpEntry*, std::vector<Args>>> matched;
+            int best = -1;
+            for (auto& e : entries) {
+                auto words = command_words(e);
+                if (words.size() < k) continue;
+                int hits = 0;
+                bool ok = true;
+                for (size_t i = 0; i < k && ok; i++) {
+                    bool any = false;
+                    for (auto& alt : words[i]) {
+                        if (!is_placeholder(alt)) {
+                            if (alt == a[i]) any = true, hits++;
+                            continue;
+                        }
+                        auto vals = values(kind_of(alt), a, words);  // a listed kind must hold a listed value
+                        any = any || vals.empty() || std::any_of(vals.begin(), vals.end(), [&](auto& v) { return lower(v.first) == lower(a[i]); });
+                    }
+                    ok = any;
+                }
+                if (!ok || hits < best) continue;
+                if (hits > best) matched.clear(), best = hits;
+                matched.emplace_back(&e, words);
+            }
+            if (matched.empty()) continue;
+            std::string text;
+            Items items;
+            for (auto& [e, words] : matched) {
+                bool show_entry = words.size() == k;
+                if (words.size() > k)
+                    for (auto& alt : words[k]) {
+                        auto vals = is_placeholder(alt) ? values(kind_of(alt), a, words) : Items{};
+                        if (vals.empty()) show_entry = true;
+                        for (auto& v : vals)
+                            if (std::none_of(items.begin(), items.end(), [&](auto& x) { return x.first == v.first; })) items.push_back(v);
+                    }
+                if (show_entry) text += e->text;
+            }
+            if (k == 2 && a[0] == "track")  // track bass filter ...: effects work without `fx`
+                for (auto& v : values("effect", a, {{"track"}, {"<track>"}}))
+                    if (std::none_of(items.begin(), items.end(), [&](auto& x) { return x.first == v.first; })) items.push_back(v);
+            return text + format(items);
+        }
+        return "";
+    }
+
+    // Like parse_target_exact(), but a wrong or incomplete target lists what may come next.
+    ModTarget parse_target(Args words) {
+        words = canonical_target(words);  // bass fx 4 cutoff, bass 4 cutoff, bass filter cutoff
+        std::string path;
+        for (auto& w : words) path += (path.empty() ? "" : " ") + w;
+        try {
+            return parse_target_exact(words, path);
+        } catch (Error& e) {
+            for (size_t n = words.size();; n--) {  // the longest valid prefix
+                Args prefix(words.begin(), words.begin() + n);
+                auto next = target_next(prefix);
+                if (!next.empty()) {
+                    std::string after;
+                    for (auto& w : prefix) after += (after.empty() ? "" : " ") + w;
+                    throw Error((n == words.size() ? "incomplete target '" + path + "'" : std::string(e.what())) +
+                                (after.empty() ? ", targets:" : ", next after '" + after + "':") + "\n" + format(next));
+                }
+                if (n == 0) throw;
+            }
+        }
+    }
+
+    // bass filter cutoff | kick gain | master comp ratio | wobble rate
+    ModTarget parse_target_exact(const Args& p, const std::string& path) {
+        if (p.size() < 2 || p.size() > 3) throw Error("bad target '" + path + "'");
         ModTarget t;
         for (auto& l : model_.lfos)
             if (strcasecmp(l.name.c_str(), p[0].c_str()) == 0) {
                 if (p.size() != 2 || (p[1] != "rate" && p[1] != "depth" && p[1] != "phase"))
-                    throw Error("lfo targets: " + l.name + ".rate|depth|phase");
+                    throw Error("bad target '" + path + "'");
                 t.lfo = l.id;
                 t.param = p[1];
                 return t;
@@ -449,15 +1102,30 @@ private:
         }
         if (p.size() == 2) {
             if (p[1] != "gain" && (!t.track || (p[1] != "pan" && p[1] != "pitch")))
-                throw Error("bad target '" + path + "' (" + (t.track ? "gain pan pitch" : "gain") + ", or <fx>.<param>)");
+                throw Error("bad target '" + path + "'");
             t.param = p[1];
             return t;
         }
-        FxModel& f = (*c)[slot(*c, p[1])];
-        if (plugin(f.plugin).param_index(p[2]) < 0) throw Error("plugin " + f.plugin + " has no param '" + p[2] + "'");
+        FxModel& f = (*c)[effect(*c, p[1])];
+        if (plugin(f.plugin).param_index(p[2]) < 0) {
+            param_gone_ = true;
+            throw Error("plugin " + f.plugin + " has no param '" + p[2] + "'");
+        }
         t.fx = f.id;
         t.param = p[2];
         return t;
+    }
+
+    std::string trigger_name(const LfoModel& l) const {
+        for (auto& t : model_.tracks)
+            if (t.id == l.trigger) return t.name;
+        return "";
+    }
+
+    // " trigger kick oneshot uni" - the non-default modes, for status lines
+    std::string lfo_modes(const LfoModel& l) const {
+        return (l.reset ? " reset" : "") + (l.trigger ? " trigger " + trigger_name(l) : "") +
+               (l.oneshot ? " oneshot" : "") + (l.uni ? " uni" : "");
     }
 
     static void check_lfo(const LfoModel& l) {
@@ -468,30 +1136,123 @@ private:
     }
 
     // Everything below samples/, symlinked files and directories included.
-    static void list_samples(std::ostream& out) {
+    static Args sample_files() {
         std::string dir = g_root + "/samples";
-        std::vector<std::string> files;
+        Args files;
         for (auto& e : fs::recursive_directory_iterator(dir, fs::directory_options::follow_directory_symlink))
             if (e.is_regular_file()) files.push_back(e.path().lexically_relative(dir).string());
         std::sort(files.begin(), files.end());
-        for (auto& f : files) out << f << "\n";
+        return files;
+    }
+
+    static void list_samples(std::ostream& out) {
+        for (auto& f : sample_files()) out << f << "\n";
     }
 
     // ------------------------------------------------ commands
 
+    // A command may start with a name instead: a track, an lfo, or an effect that is on one
+    // track (or the master) only. `bass p x.x.` = `track bass p x.x.`, `comp ratio 4` = ...
+    Args resolve_name(const Args& a) {
+        const std::string& w = a[0];
+        if (std::find(COMMANDS.begin(), COMMANDS.end(), w) != COMMANDS.end() || is_int(w)) return a;
+        for (auto& m : g_macros)
+            if (m.pattern[0] == w) return a;
+        Args owners, prefix;  // where the name is used, and how to address it
+        for (auto& t : model_.tracks)
+            if (strcasecmp(t.name.c_str(), w.c_str()) == 0) owners.push_back("track " + t.name), prefix = {"track"};
+        for (auto& l : model_.lfos)
+            if (strcasecmp(l.name.c_str(), w.c_str()) == 0) owners.push_back("lfo " + l.name), prefix = {"lfo"};
+        auto has_fx = [&](const std::vector<FxModel>& c) {
+            return std::any_of(c.begin(), c.end(), [&](auto& f) { return f.plugin == w; });
+        };
+        if (has_fx(model_.master_fx)) owners.push_back("master " + w), prefix = {"master", "fx"};
+        for (auto& t : model_.tracks)
+            if (has_fx(t.fx)) owners.push_back(t.name + " " + w), prefix = {"track", t.name, "fx"};
+        if (owners.empty()) return a;  // an unknown command, reported later
+        if (owners.size() > 1) {
+            std::string list;
+            for (auto& o : owners) list += (list.empty() ? "" : " / ") + o + " ...";
+            throw Error("'" + w + "' is ambiguous: " + list);
+        }
+        prefix.insert(prefix.end(), a.begin(), a.end());
+        return prefix;
+    }
+
     void run(const Args& args, std::ostream& out) {
-        Args a = args;
+        Args a = resolve_name(args);
         if (a[0] == "t") a[0] = "track";
-        if (a[0] == "track" && a.size() > 2) {
+        if (a[0] == "p") a[0] = "pattern";
+        if (a[0] == "track" && a.size() > 2 && a[1] != "add" && a[1] != "rm") {  // not in names
             if (a[2] == "p") a[2] = "pattern";
             else if (a[2] == "b") a[2] = "bar";
+            else if (a[2] == "s") a[2] = "step";
         }
+        std::map<std::string, std::string> vars;
+        if (const Macro* m = match_macro(a, vars)) {
+            if (macro_depth_ >= 8) throw Error("macros nested too deep");
+            macro_depth_++;
+            try {
+                for (auto& line : m->body) {
+                    bool ignore = line[0] == '-';
+                    std::string text = substitute(ignore ? line.substr(1) : line, vars);
+                    for (auto& cmd : tokenize(text)) {
+                        std::ostringstream quiet;
+                        try {
+                            run(cmd, ignore ? quiet : out);
+                        } catch (Error& e) {
+                            if (!ignore) throw Error(std::string(e.what()) + "\n(in macro line: " + text + ")");
+                        }
+                    }
+                }
+            } catch (...) {
+                macro_depth_--;
+                throw;
+            }
+            macro_depth_--;
+            return;
+        }
+        // track bass filter ... / master comp ... : the word names an fx of that track
+        auto fx_word = [&](size_t owner, size_t word) {
+            static const Args props = {"gain", "pan", "pitch", "mute", "unmute", "solo", "unsolo", "pattern", "bar",
+                                       "nudge", "choke", "free", "sample", "rename", "fx", "add", "rm", "step"};
+            if (a.size() <= word || std::find(props.begin(), props.end(), a[word]) != props.end()) return false;
+            try {
+                return has_effect(chain(a[owner]), a[word]);
+            } catch (Error&) {
+                return false;
+            }
+        };
+        if ((a[0] == "track" && fx_word(1, 2)) || (a[0] == "master" && fx_word(0, 1)))
+            a.insert(a.begin() + (a[0] == "master" ? 1 : 2), "fx");
+        Args typed = a;  // for the usage hint: the short form `fx <t> ...` is documented as `track <t> fx ...`
+        if (a[0] == "fx" && a.size() > 1) {
+            typed = {"track", a[1], "fx"};
+            typed.insert(typed.end(), a.begin() + 2, a.end());
+        }
+        // track <t> fx ... and master fx ... are the fx command
+        if ((a[0] == "track" && a.size() > 2 && a[2] == "fx") || (a[0] == "master" && a.size() > 1 && a[1] == "fx")) {
+            Args f = {"fx", a[0] == "master" ? "master" : a[1]};
+            f.insert(f.end(), a.begin() + (a[0] == "master" ? 2 : 3), a.end());
+            a = f;
+        }
+        // A failing command shows the help for what was typed.
+        try {
+            exec(a, out);
+        } catch (Error& e) {
+            std::string msg = e.what(), usage = hint_for(typed);
+            if (msg.find('\n') != std::string::npos || usage.empty()) throw;
+            throw Error(msg + "\n" + usage);
+        }
+    }
+
+    void exec(const Args& a, std::ostream& out) {
         const std::string& c = a[0];
         if (c == "status") status(a.size() > 1 && a[1] == "json", out);
-        else if (c == "help") out << (a.size() > 1 ? help_for(a[1] == "t" ? "track" : a[1]) : HELP);
+        else if (c == "help") out << (a.size() > 1 ? help_for(a[1] == "t" ? "track" : a[1]) : HELP + std::string("\nmacros (macros.tb)\n") + g_macro_help);
         else if (c == "quit") { g_quit = 1; out << "bye\n"; }
         else if (c == "play" && a.size() == 1) { model_.playing = true; transport_ = true; out << "playing\n"; }
-        else if (c == "stop") { model_.playing = false; model_.rewind++; transport_ = true; out << "stopped\n"; }
+        else if (c == "stop" && a.size() == 1) { model_.playing = false; model_.rewind++; transport_ = true; out << "stopped\n"; }
         else if (c == "pause") { model_.playing = false; transport_ = true; out << "paused\n"; }
         else if (c == "rewind") { model_.rewind++; transport_ = true; out << "rewound\n"; }
         else if (c == "tempo") {
@@ -501,30 +1262,62 @@ private:
             edited_ = true;
             out << "tempo " << fmt(v) << " bpm\n";
         } else if (c == "loop") {
-            int v = (int)value(need(a, 1, "bars"), model_.loop_bars);
-            if (v < 1 || v > 64) throw Error("loop out of range (1..64 bars)");
-            model_.loop_bars = v;
             edited_ = true;
-            out << "loop " << v << " bars\n";
-        } else if (c == "master") {
-            if (need(a, 1, "'gain'") != "gain") throw Error("usage: master gain <dB>");
-            model_.master_db = (float)value(need(a, 2, "dB"), model_.master_db);
-            edited_ = true;
+            if (a.size() > 2) {
+                set_loop(bar_no(a[1]), bar_no(a[2]), out);
+            } else {
+                int v = (int)value(need(a, 1, "bars"), model_.loop_bars());
+                if (model_.song_view) {
+                    set_loop(1, v, out);
+                } else {
+                    if (v < 1 || v > 64) throw Error("loop out of range (1..64 bars)");
+                    model_.patterns[model_.cur].bars = v;
+                    out << "loop " << v << " bars\n";
+                }
+            }
+        } else if (c == "jump") {
+            int step = jump_target(need(a, 1, "position"));
+            int lo = (model_.song_view ? model_.song_lo() : 0) * STEPS_PER_BAR;
+            int hi = (model_.song_view ? model_.song_hi() : model_.bars()) * STEPS_PER_BAR;
+            if (step < lo || step >= hi)
+                throw Error("position outside the loop (bars " + std::to_string(lo / STEPS_PER_BAR + 1) + ".." + std::to_string(hi / STEPS_PER_BAR) + ")");
+            model_.jump_step = step;
+            model_.jump_seq++;
+            transport_ = true;
+            out << "jump " << pos_str(step) << "\n";
+        } else if (c == "view") {
+            if (a.size() > 1 && a[1] != "pattern" && a[1] != "song") throw Error("view pattern|song");
+            if (a.size() > 1) model_.song_view = a[1] == "song", transport_ = true;
+            out << "view " << (model_.song_view ? "song" : "pattern") << "\n";
+        } else if (c == "switch") {
+            model_.cur = pattern_index(need(a, 1, "pattern"));
+            transport_ = true;
+            out << "pattern " << model_.cur + 1 << " " << model_.patterns[model_.cur].name << "\n";
+        } else if (c == "pattern") cmd_pattern(a, out);
+        else if (c == "song") cmd_song(a, out);
+        else if (c == "master") {
+            if (need(a, 1, "'gain' or 'fx'") != "gain") throw Error("usage: master gain <dB> | master fx ...");
+            if (a.size() > 2) model_.master_db = (float)value(a[2], model_.master_db), edited_ = true;  // no value: show it
             out << "master gain " << fmt(model_.master_db, 1) << " dB\n";
         } else if (c == "track") cmd_track(a, out);
         else if (c == "lfo") cmd_lfo(a, out);
         else if (c == "fx") cmd_fx(a, out);
         else if (c == "plugin") cmd_plugin(a, out);
-        else if (c == "samples" || c == "sample" || (c == "play" && a.size() > 1)) {
-            // samples [list] | samples play <file> | sample ... | play sample <file>
-            if (c == "play" && a[1] != "sample") throw Error("usage: play | play sample <file>");
+        else if (c == "samples" || c == "sample" || ((c == "play" || c == "stop") && a.size() > 1)) {
+            // samples [list] | samples play <file> | samples stop | sample ... | play sample <file> | stop sample
+            if ((c == "play" || c == "stop") && a[1] != "sample") throw Error("usage: " + c + " | " + c + " sample");
             if (a.size() == 1 || a[1] == "list") list_samples(out);
+            else if (c == "stop" || a[1] == "stop") {
+                rt_->preview_stop();
+                transport_ = true;
+                out << "preview stopped\n";
+            }
             else if (c == "play" || a[1] == "play") {
                 std::string f = sample_path(need(a, 2, "sample file"));
                 if (auto err = rt_->preview(f); !err.empty()) throw Error(err);
                 transport_ = true;
                 out << "preview " << f << "\n";
-            } else throw Error("usage: samples [list] | samples play <file>");
+            } else throw Error("usage: samples [list] | samples play <file> | samples stop");
         }
         else if (c == "undo" || c == "redo") {
             auto& from = c == "undo" ? undo_ : redo_;
@@ -532,10 +1325,11 @@ private:
             if (from.empty()) throw Error("nothing to " + c);
             Model m = from.back();
             from.pop_back();
-            m.playing = model_.playing;
-            m.rewind = model_.rewind;
+            keep_transport(m);
+            m.cur = std::min(model_.cur, (int)m.patterns.size() - 1);
             to.push_back(model_);
             model_ = m;
+            changed_ = true;
             transport_ = true;  // sync, but don't push onto the undo stack
             out << c << " ok\n";
         } else if (c == "save") {
@@ -545,24 +1339,182 @@ private:
             if (!f) throw Error("cannot write " + p);
             f << serialize();
             project_ = p;
+            clean_ = true;
             out << "saved " << p << "\n";
         } else if (c == "load") {
-            std::string p = out_path(need(a, 1, "file"));
+            std::string p = project_path(need(a, 1, "project"));
             std::ifstream f(p);
             if (!f) throw Error("cannot read " + p);
             std::stringstream ss;
             ss << f.rdbuf();
             Model fresh;
-            fresh.playing = model_.playing;
-            fresh.rewind = model_.rewind;
+            keep_transport(fresh);
+            fresh.song_view = false;  // a project's `loop <bars>` is a pattern length
+            bool view = model_.song_view;
             model_ = fresh;
             std::ostringstream ignore;
-            for (auto& cmd : tokenize(ss.str())) run(cmd, ignore);
+            std::vector<std::string> warnings;
+            load_warnings_ = &warnings;
+            try {
+                for (auto& cmd : tokenize(ss.str())) {
+                    param_gone_ = false;
+                    try {
+                        run(cmd, ignore);
+                    } catch (Error& e) {  // a route or lock on a param the plugin no longer has: skip it
+                        if (!param_gone_) throw;
+                        std::string line = e.what(), text;
+                        for (auto& w : cmd) text += (text.empty() ? "" : " ") + w;
+                        warnings.push_back("skipped '" + text + "': " + line.substr(0, line.find('\n')));
+                    }
+                }
+            } catch (...) {
+                load_warnings_ = nullptr;
+                throw;
+            }
+            load_warnings_ = nullptr;
+            model_.song_view = view;
             edited_ = true;
+            clean_ = true;
             project_ = p;
             out << "loaded " << p << " (" << model_.tracks.size() << " tracks)\n";
+            for (auto& w : warnings) out << "warning: " << w << "\n";
         } else if (c == "render") cmd_render(a, out);
-        else throw Error("unknown command '" + c + "' (see: tb help)");
+        else throw Error("unknown command '" + c + "' (see: help)");
+    }
+
+    // What undo and load leave alone: the transport and the view.
+    void keep_transport(Model& m) const {
+        m.playing = model_.playing;
+        m.rewind = model_.rewind;
+        m.song_view = model_.song_view;
+        m.jump_seq = model_.jump_seq;
+        m.jump_step = model_.jump_step;
+    }
+
+    int pattern_index(const std::string& ref) const {
+        if (is_int(ref)) {
+            size_t i = std::stoul(ref);
+            if (i < 1 || i > model_.patterns.size()) throw Error("no pattern " + ref);
+            return (int)i - 1;
+        }
+        for (size_t i = 0; i < model_.patterns.size(); i++)
+            if (strcasecmp(model_.patterns[i].name.c_str(), ref.c_str()) == 0) return (int)i;
+        throw Error("no pattern '" + ref + "'");
+    }
+
+    void check_pattern_name(const std::string& n) const {
+        if (n.empty() || is_int(n) || !std::all_of(n.begin(), n.end(), [](char c) { return isalnum(c) || c == '_' || c == '-'; }))
+            throw Error("bad name '" + n + "' (letters, digits, _ and -; not purely numeric)");
+        for (auto& p : model_.patterns)
+            if (strcasecmp(p.name.c_str(), n.c_str()) == 0) throw Error("a pattern '" + n + "' exists already");
+    }
+
+    static int bar_no(const std::string& s) {
+        if (!is_int(s) || std::stoi(s) < 1 || std::stoi(s) > MAX_SONG_BARS)
+            throw Error("bad bar '" + s + "' (1.." + std::to_string(MAX_SONG_BARS) + ")");
+        return std::stoi(s);
+    }
+
+    // The step (0-based) named by a bar (5), bar.beat.16th (5.3.1) or a time (1:30, 45s).
+    int jump_target(const std::string& p) const {
+        Error bad("bad position '" + p + "' (a bar: 5, bar.beat.16th: 5.3.1, or a time: 1:30, 45s)");
+        double sec = -1;
+        if (size_t colon = p.find(':'); colon != std::string::npos) {
+            std::string m = p.substr(0, colon), s = p.substr(colon + 1);
+            if (!is_int(m) || !is_number(s)) throw bad;
+            sec = std::stoi(m) * 60 + value(s, 0);
+        } else if (p.size() > 1 && p.back() == 's' && is_number(p.substr(0, p.size() - 1))) {
+            sec = value(p.substr(0, p.size() - 1), 0);
+        }
+        if (sec >= 0) return (int)std::lround(sec * model_.bpm / 60 * 4);
+        std::vector<int> v;
+        std::istringstream in(p);
+        for (std::string x; std::getline(in, x, '.');) {
+            if (!is_int(x)) throw bad;
+            v.push_back(std::stoi(x));
+        }
+        if (v.size() == 1 && v[0] >= 1) return (v[0] - 1) * STEPS_PER_BAR;
+        if (v.size() == 3 && v[0] >= 1 && v[1] >= 1 && v[1] <= 4 && v[2] >= 1 && v[2] <= 4)
+            return (v[0] - 1) * STEPS_PER_BAR + (v[1] - 1) * 4 + v[2] - 1;
+        throw bad;
+    }
+
+    void set_loop(int from, int to, std::ostream& out) {
+        if (from < 1 || to < from || to > MAX_SONG_BARS)
+            throw Error("bad loop " + std::to_string(from) + " " + std::to_string(to) + " (from <= to, bars 1.." + std::to_string(MAX_SONG_BARS) + ")");
+        model_.loop_from = from;
+        model_.loop_to = to;
+        out << "loop " << from << " " << to << (from == to ? " (off: the song plays through)" : "") << "\n";
+    }
+
+    void cmd_pattern(const Args& a, std::ostream& out) {
+        if (a.size() == 1) {
+            for (size_t i = 0; i < model_.patterns.size(); i++) {
+                auto& p = model_.patterns[i];
+                out << i + 1 << " " << p.name << "  " << p.bars << (p.bars > 1 ? " bars" : " bar") << (int(i) == model_.cur ? "  (current)" : "") << "\n";
+            }
+            return;
+        }
+        const std::string& sub = a[1];
+        if (sub == "add" || sub == "dup") {
+            std::string name = a.size() > 2 ? a[2] : "";
+            for (size_t n = model_.patterns.size() + 1; name.empty(); n++) {
+                bool taken = std::any_of(model_.patterns.begin(), model_.patterns.end(), [&](auto& p) { return p.name == "p" + std::to_string(n); });
+                if (!taken) name = "p" + std::to_string(n);
+            }
+            check_pattern_name(name);
+            // a copy goes right behind the current pattern, a new one to the end
+            int at = sub == "dup" ? model_.cur + 1 : (int)model_.patterns.size();
+            for (auto& t : model_.tracks) t.steps.insert(t.steps.begin() + at, sub == "dup" ? cur(t) : TrackSteps{});
+            model_.patterns.insert(model_.patterns.begin() + at, {name, sub == "dup" ? model_.bars() : 1});
+            for (auto& b : model_.song) b = b >= at ? b + 1 : b;
+            model_.cur = at;
+            edited_ = true;
+            out << "pattern " << model_.cur + 1 << " " << name << " added\n";
+        } else if (sub == "rm") {
+            int i = pattern_index(need(a, 2, "pattern"));
+            if (model_.patterns.size() == 1) throw Error("the last pattern cannot be removed");
+            std::string name = model_.patterns[i].name;
+            model_.patterns.erase(model_.patterns.begin() + i);
+            for (auto& t : model_.tracks) t.steps.erase(t.steps.begin() + i);
+            for (auto& b : model_.song) b = b == i ? -1 : b > i ? b - 1 : b;
+            while (!model_.song.empty() && model_.song.back() < 0) model_.song.pop_back();
+            model_.cur = model_.cur > i ? model_.cur - 1 : std::min(model_.cur, (int)model_.patterns.size() - 1);
+            edited_ = true;
+            out << "pattern " << name << " removed\n";
+        } else if (sub == "rename") {
+            int i = pattern_index(need(a, 2, "pattern"));
+            check_pattern_name(need(a, 3, "name"));
+            model_.patterns[i].name = a[3];
+            edited_ = true;
+            out << "pattern " << i + 1 << " is " << a[3] << "\n";
+        } else throw Error("unknown pattern op '" + sub + "'");
+    }
+
+    void cmd_song(const Args& a, std::ostream& out) {
+        if (a.size() == 1) {
+            std::string runs;
+            for (size_t b = 0; b < model_.song.size();) {
+                size_t e = b;
+                while (e + 1 < model_.song.size() && model_.song[e + 1] == model_.song[b]) e++;
+                if (model_.song[b] >= 0)
+                    runs += std::string(runs.empty() ? "" : ", ") + std::to_string(b + 1) + (e > b ? "-" + std::to_string(e + 1) : "") + " " + model_.patterns[model_.song[b]].name;
+                b = e + 1;
+            }
+            out << "song  " << (runs.empty() ? "(empty)" : runs) << "  loop " << model_.loop_from << " " << model_.loop_to << (model_.loop_on() ? "" : " (off)") << "\n";
+            return;
+        }
+        bool set = a[1] == "set";
+        if (!set && a[1] != "rm") throw Error("unknown song op '" + a[1] + "'");
+        size_t first = set ? 3 : 2;
+        int pat = set ? pattern_index(need(a, 2, "pattern")) : -1;
+        int from = bar_no(need(a, first, "from bar")), to = a.size() > first + 1 ? bar_no(a[first + 1]) : from;
+        if (to < from) throw Error("bars from..to, from <= to");
+        if (set && (int)model_.song.size() < to) model_.song.resize(to, -1);
+        for (int b = from; b <= to && b <= (int)model_.song.size(); b++) model_.song[b - 1] = pat;
+        while (!model_.song.empty() && model_.song.back() < 0) model_.song.pop_back();
+        edited_ = true;
+        out << "song bars " << from << (to > from ? "-" + std::to_string(to) : "") << (set ? " = " + model_.patterns[pat].name : " emptied") << "\n";
     }
 
     void cmd_track(const Args& args, std::ostream& out) {
@@ -570,12 +1522,21 @@ private:
         const std::string& sub = need(a, 1, "track name or 'add'");
         if (sub == "add") {
             TrackModel t;
+            t.steps.resize(model_.patterns.size());
             t.free = a.size() > 2 && a[2] == "free";
             if (t.free) a.erase(a.begin() + 2);
             t.name = need(a, 2, "name");
             check_name(t.name);
-            t.sample = a.size() > 3 ? sample_path(a[3]) : "";
-            for (size_t i = 4; i < a.size(); i++) t.pattern += a[i];
+            size_t pat = 4;
+            if (a.size() > 3 && (a[3] == "synth" || a[3] == "midi")) {
+                t.kind = a[3];
+                if (t.kind == "synth") t.fx.push_back(new_fx(need(a, 4, "instrument"), true));
+                else t.channel = midi_channel(need(a, 4, "channel (1..16)"));
+                pat = 5;
+            } else {
+                t.sample = a.size() > 3 ? sample_path(a[3]) : "";
+            }
+            for (size_t i = pat; i < a.size(); i++) cur(t).pattern += a[i];
             t.id = model_.next_id++;
             model_.tracks.push_back(t);
             edited_ = true;
@@ -591,10 +1552,13 @@ private:
             return;
         }
         TrackModel& t = track(sub);
-        const std::string& prop = need(a, 2, "property (gain pan pitch mute unmute solo unsolo pattern bar nudge choke free sample rename)");
+        const std::string& prop = need(a, 2, "property (gain pan pitch mute unmute solo unsolo pattern bar step nudge choke free sample rename)");
         bool was_edited = edited_;
         edited_ = true;
-        if (prop == "gain") t.gain_db = (float)value(need(a, 3, "dB"), t.gain_db), out << t.name << " gain " << fmt(t.gain_db, 1) << " dB\n";
+        if ((prop == "gain" || prop == "pan" || prop == "pitch") && a.size() == 3) {  // no value: show it
+            edited_ = was_edited;
+            out << t.name << " " << prop << " " << (prop == "gain" ? fmt(t.gain_db, 1) + " dB" : prop == "pan" ? fmt(t.pan) : fmt(t.pitch) + " st") << "\n";
+        } else if (prop == "gain") t.gain_db = (float)value(need(a, 3, "dB"), t.gain_db), out << t.name << " gain " << fmt(t.gain_db, 1) << " dB\n";
         else if (prop == "pan") t.pan = std::clamp((float)value(need(a, 3, "pan"), t.pan), -1.f, 1.f), out << t.name << " pan " << fmt(t.pan) << "\n";
         else if (prop == "pitch") t.pitch = std::clamp((float)value(need(a, 3, "semitones"), t.pitch), -48.f, 48.f), out << t.name << " pitch " << fmt(t.pitch) << " st\n";
         else if (prop == "mute") t.mute = true, out << t.name << " muted\n";
@@ -603,12 +1567,12 @@ private:
         else if (prop == "unsolo") t.solo = false, out << t.name << " unsolo\n";
         else if (prop == "pattern" && a.size() == 3) {
             edited_ = was_edited;  // only shown
-            out << t.name << " pattern " << (t.pattern.empty() ? "(empty)" : t.pattern) << "\n";
+            out << t.name << " pattern " << (cur(t).pattern.empty() ? "(empty)" : cur(t).pattern) << "\n";
         } else if (prop == "pattern") {
-            t.pattern.clear();
-            for (size_t i = 3; i < a.size(); i++) t.pattern += a[i];
+            cur(t).pattern.clear();
+            for (size_t i = 3; i < a.size(); i++) cur(t).pattern += a[i];
             std::string err;
-            auto steps = parse_pattern(t.pattern, err);
+            auto steps = parse_pattern(cur(t).pattern, err);
             if (!err.empty()) throw Error(err);
             out << t.name << " pattern " << steps.size() << " steps\n";
         } else if (prop == "free") {
@@ -617,28 +1581,90 @@ private:
         } else if (prop == "bar") {
             if (t.free) throw Error(t.name + " is a free track, it has no bars");
             int n = (int)value(need(a, 3, "bar number"), 0);
-            if (n < 1 || n > model_.loop_bars) throw Error("bar outside the loop (1.." + std::to_string(model_.loop_bars) + ")");
-            std::string bar, err;
-            for (size_t i = 4; i < a.size(); i++) bar += a[i];
-            bar = steps_of(bar);
-            parse_pattern(bar, err);
+            if (n < 1 || n > model_.bars()) throw Error("bar outside the loop (1.." + std::to_string(model_.bars()) + ")");
+            std::string text, err;
+            for (size_t i = 4; i < a.size(); i++) text += a[i];
+            parse_pattern(text, err);
             if (!err.empty()) throw Error(err);
+            auto bar = pattern_steps(text);
             if (bar.empty() || bar.size() > STEPS_PER_BAR) throw Error("a bar has 1..16 steps");
-            std::string p = steps_of(t.pattern);
-            if (p.empty()) p = ".";
-            std::string full;
-            for (size_t i = 0; i < std::max<size_t>(p.size(), model_.loop_bars * STEPS_PER_BAR); i++) full += p[i % p.size()];
+            auto full = unrolled(t);
             for (int i = 0; i < STEPS_PER_BAR; i++) full[(n - 1) * STEPS_PER_BAR + i] = bar[i % bar.size()];
-            t.pattern = group_bars(full);
+            cur(t).pattern = group_bars(full);
             out << t.name << " bar " << n << " set, pattern " << full.size() << " steps\n";
+        } else if (prop == "step") {
+            const std::string& pos = need(a, 3, "position (bar.beat.16th or step number)");
+            int first = 0, last = 0;
+            if (!parse_steps(pos, first, last))
+                throw Error("bad position '" + pos + "' (2.3.1, a step number, or a range: 1.2.3-2.1.1, 1.2.3-5, 5-12)");
+            std::string range = pos_str(first - 1) + (last > first ? "-" + pos_str(last - 1) : "");
+            auto full = unrolled(t);
+            if (last > (int)full.size()) throw Error("position outside the pattern (1.." + std::to_string(full.size()) + ")");
+            if (a.size() == 4) {  // show
+                edited_ = was_edited;
+                for (int n = first; n <= last; n++) {
+                    out << pos_str(n - 1) << "  " << full[n - 1] << "\n";
+                    for (auto& l : cur(t).locks)
+                        if (l.step == n - 1) out << "    " << lock_line(t, l) << "\n";
+                }
+                return;
+            }
+            std::string err;
+            auto step = pattern_steps(a[4]);
+            if (a.size() == 5 && step.size() == 1 && (parse_pattern(a[4], err), err.empty())) {  // a pattern step
+                for (int n = first; n <= last; n++) full[n - 1] = step[0];
+                cur(t).pattern = group_bars(full);
+                out << t.name << " step " << range << " = " << step[0] << "\n";
+                return;
+            }
+            auto in_range = [&](const Lock& l) { return l.step >= first - 1 && l.step < last; };
+            if (a[4] == "clear") {
+                std::erase_if(cur(t).locks, in_range);
+                out << t.name << " step " << range << " locks cleared\n";
+                return;
+            }
+            // a lock: <param words> <value>|off [{cond}]
+            Args words(a.begin() + 4, a.end());
+            std::string cond;
+            if (words.back().size() > 1 && words.back().front() == '{' && words.back().back() == '}')
+                cond = words.back().substr(1, words.back().size() - 2), words.pop_back();
+            std::string v = words.size() > 1 ? words.back() : "";
+            bool off = v == "off";
+            if (off || is_number(v)) words.pop_back();
+            else v.clear();
+            words.insert(words.begin(), t.name);
+            ModTarget target = parse_target(words);
+            if (target.track != t.id) throw Error("a lock can only set a param of " + t.name + " or its effects");
+            std::string name = lock_name(t, target);
+            if (off) {
+                if (!std::erase_if(cur(t).locks, [&](auto& l) { return in_range(l) && l.target == target; }))
+                    throw Error("no lock on " + name + " at " + range);
+                out << t.name << " step " << range << " " << name << " lock removed\n";
+                return;
+            }
+            std::string info;
+            for (auto& [n, i] : all_targets())
+                if (n == target_name(model_, target)) info = i;
+            if (v.empty()) throw Error("missing value for " + name + " (" + info + ")");
+            Cond c;
+            if (!cond.empty() && !parse_cond(cond, c)) throw Error("bad condition {" + cond + "} ({4} every 4th time, {20%} chance)");
+            auto [lo, hi, now] = target_range(target);
+            float val = std::clamp((float)value(v, now), lo, hi);
+            cur(t).pattern = group_bars(full);  // the locked steps exist in the pattern
+            for (int n = first; n <= last; n++) {
+                std::erase_if(cur(t).locks, [&](auto& l) { return l.step == n - 1 && l.target == target; });
+                cur(t).locks.push_back({n - 1, target, val, cond});
+            }
+            std::sort(cur(t).locks.begin(), cur(t).locks.end(), [](auto& x, auto& y) { return x.step < y.step; });
+            out << t.name << " step " << range << " " << name << " = " << fmt(val) << (cond.empty() ? "" : " {" + cond + "}") << "\n";
         } else if (prop == "nudge") {
-            t.nudge.clear();
+            cur(t).nudge.clear();
             for (size_t i = 3; i < a.size(); i++) {
                 float v = (float)value(a[i], 0);
                 if (v < -50 || v > 50) throw Error("nudge out of range (-50..50 % of a 16th): " + a[i]);
-                t.nudge.push_back(v);
+                cur(t).nudge.push_back(v);
             }
-            out << t.name << " nudge " << (t.nudge.empty() ? "off" : join(t.nudge)) << "\n";
+            out << t.name << " nudge " << (cur(t).nudge.empty() ? "off" : join(cur(t).nudge)) << "\n";
         } else if (prop == "choke") {
             t.choke = (int)value(need(a, 3, "group (0 = off)"), t.choke);
             if (t.choke < 0 || t.choke > 99) throw Error("choke group out of range (0..99)");
@@ -646,8 +1672,26 @@ private:
         } else if (prop == "sample" && (a.size() == 3 || a[3] == "list")) {
             edited_ = was_edited;  // only shown
             list_samples(out);
-        } else if (prop == "sample") t.sample = sample_path(a[3]), out << t.name << " sample " << t.sample << "\n";
-        else if (prop == "rename") {
+        } else if (prop == "sample") {
+            t.sample = sample_path(a[3]);
+            set_kind(t, "sample");
+            out << t.name << " sample " << t.sample << "\n";
+        } else if (prop == "synth") {
+            FxModel f = new_fx(need(a, 3, "instrument"), true);
+            set_kind(t, "synth");
+            if (t.fx.empty() || !plugin(t.fx[0].plugin).desc->note_on) t.fx.insert(t.fx.begin(), f);
+            else t.fx[0] = f;
+            out << t.name << " is a synth track (" << f.plugin << ")\n";
+        } else if (prop == "midi") {
+            t.channel = midi_channel(need(a, 3, "channel (1..16)"));
+            set_kind(t, "midi");
+            out << t.name << " sends MIDI on channel " << t.channel << "\n";
+        } else if (prop == "note") {
+            int n = parse_note(lower(need(a, 3, "note (c4, eb3, f#2)")));
+            if (n < 0) throw Error("bad note '" + a[3] + "' (c4, eb3, f#2: letter, # or b, octave 0..9)");
+            t.root = n;
+            out << t.name << " root note " << note_name(n) << "\n";
+        } else if (prop == "rename") {
             std::string n = need(a, 3, "name");
             if (strcasecmp(n.c_str(), t.name.c_str()) != 0) check_name(n);
             out << t.name << " renamed to " << n << "\n";
@@ -677,26 +1721,60 @@ private:
             return;
         }
         LfoModel& l = lfo(sub);
-        const std::string& prop = need(a, 2, "property (shape rate depth phase reset to unmap)");
+        const std::string& prop = need(a, 2, "property (shape rate depth phase reset trigger oneshot polarity to unmap)");
         if (prop == "shape") l.shape = need(a, 3, "shape"), check_lfo(l), out << l.name << " shape " << l.shape << "\n";
         else if (prop == "rate") l.rate = need(a, 3, "rate"), check_lfo(l), out << l.name << " rate " << l.rate << "\n";
         else if (prop == "depth") l.depth = std::clamp((float)value(need(a, 3, "0..1"), l.depth), 0.f, 1.f), out << l.name << " depth " << fmt(l.depth) << "\n";
         else if (prop == "phase") l.phase = std::clamp((float)value(need(a, 3, "degrees"), l.phase), 0.f, 360.f), out << l.name << " phase " << fmt(l.phase) << "\n";
         else if (prop == "reset") l.reset = a.size() < 4 || a[3] == "on", out << l.name << " reset " << (l.reset ? "on" : "off") << "\n";
+        else if (prop == "oneshot") l.oneshot = a.size() < 4 || a[3] == "on", out << l.name << " oneshot " << (l.oneshot ? "on" : "off") << "\n";
+        else if (prop == "polarity") {
+            const std::string& p = need(a, 3, "uni or bi");
+            if (p != "uni" && p != "bi") throw Error("polarity is uni or bi");
+            l.uni = p == "uni";
+            out << l.name << " polarity " << p << "\n";
+        } else if (prop == "trigger") {
+            const std::string& t = need(a, 3, "track or off");
+            l.trigger = t == "off" ? 0 : track(t).id;
+            out << l.name << " trigger " << (l.trigger ? track(t).name : "off") << "\n";
+        }
         else if (prop == "to") {
-            ModTarget t = parse_target(need(a, 3, "target"));
+            // lfo wobble to bass filter cutoff 1500: a number at the end is the amount
+            Args words(a.begin() + 3, a.end());
+            std::string amount;
+            if (words.size() > 1 && is_number(words.back())) {  // only if a whole target stands before it: bass fx 4 is not "bass fx", 4
+                Args head(words.begin(), words.end() - 1);
+                try {
+                    head = canonical_target(head);
+                    parse_target_exact(head, "");
+                    amount = words.back(), words.pop_back();
+                } catch (AmbiguousFx&) {
+                    throw;
+                } catch (Error&) {
+                }
+            }
+            if (words.empty()) throw Error("missing target");
+            ModTarget t = parse_target(words);
+            if (amount.empty()) {
+                std::string name = target_name(model_, t), info;
+                for (auto& [n, i] : all_targets())
+                    if (n == name) info = i;
+                throw Error("missing amount for " + name + " (" + info + "; the target swings +-amount)");
+            }
             auto it = std::find_if(l.routes.begin(), l.routes.end(), [&](auto& r) { return r.target == t; });
             if (it == l.routes.end()) it = l.routes.insert(l.routes.end(), Route{t, 0});
-            it->amount = (float)value(need(a, 4, "amount"), it->amount);
+            it->amount = (float)value(amount, it->amount);
             out << l.name << " -> " << target_name(model_, t) << " " << fmt(it->amount) << "\n";
         } else if (prop == "unmap") {
-            const std::string& what = need(a, 3, "target or 'all'");
-            if (what == "all") l.routes.clear();
+            Args words(a.begin() + 3, a.end());
+            if (words.empty()) throw Error("missing target or 'all'");
+            if (words[0] == "all") l.routes.clear();
             else {
-                ModTarget t = parse_target(what);
-                if (!std::erase_if(l.routes, [&](auto& r) { return r.target == t; })) throw Error(l.name + " is not routed to " + what);
+                ModTarget t = parse_target(words);
+                if (!std::erase_if(l.routes, [&](auto& r) { return r.target == t; }))
+                    throw Error(l.name + " is not routed to " + target_name(model_, t));
             }
-            out << l.name << " unmapped " << what << "\n";
+            out << l.name << " unmapped " << (words[0] == "all" ? "all" : target_name(model_, parse_target(words))) << "\n";
         } else throw Error("unknown lfo property '" + prop + "'");
     }
 
@@ -714,16 +1792,31 @@ private:
                 i += 2;
             }
             int idx = pl.param_index(k);
+            if (idx < 0 && load_warnings_) {  // a project saved with an older plugin version
+                load_warnings_->push_back(f.plugin + ": param '" + k + "' no longer exists, skipped");
+                continue;
+            }
             if (idx < 0) {
-                std::string ids;
-                for (int j = 0; j < pl.desc->num_params; j++) ids += std::string(" ") + pl.desc->params[j].id;
-                throw Error("plugin " + f.plugin + " has no param '" + k + "' (params:" + ids + ")");
+                std::ostringstream ps;
+                param_lines(pl, &f, ps);
+                throw Error("plugin " + f.plugin + " has no param '" + k + "', params:\n" + ps.str());
             }
             auto& p = pl.desc->params[idx];
             auto cur = f.params.count(k) ? f.params[k] : p.def;
-            float want = (float)value(v, cur), val = std::clamp(want, p.min, p.max);
+            float want;
+            bool note = v.find('/') != std::string::npos, hz = lower(v).ends_with("hz") && std::string(p.unit) == "ms";
+            if ((p.flags & TB_PARAM_SYNC) && (note || hz)) {
+                if (!rate_value(lower(v), p.unit, model_.bpm, want)) throw Error("bad note value '" + v + "' (1/8, 1/4d, 1/8t, 0.5hz)");
+                if (note) f.synced[k] = v;
+                else f.synced.erase(k);
+            } else {
+                if (note) throw Error(k + " takes no note values");
+                want = (float)value(v, cur);
+                f.synced.erase(k);
+            }
+            float val = std::clamp(want, p.min, p.max);
             f.params[k] = val;
-            out << "  " << k << " = " << fmt(val) << " " << p.unit
+            out << "  " << k << " = " << (note ? v + " (" + fmt(val) + " " + p.unit + " at " + fmt(model_.bpm) + " bpm)" : fmt(val) + " " + p.unit)
                 << (val != want ? " (clamped, range " + fmt(p.min) + ".." + fmt(p.max) + ")" : "") << "\n";
         }
     }
@@ -731,56 +1824,101 @@ private:
     void cmd_fx(const Args& a, std::ostream& out) {
         const std::string& where = need(a, 1, "track or 'master'");
         auto& c = chain(where);
-        const std::string& op = need(a, 2, "'add', 'rm', 'move', 'clear' or slot");
-        edited_ = true;
-        if (op == "add") {
-            FxModel f;
-            f.plugin = need(a, 3, "plugin");
+        if (a.size() == 2) {  // list
+            for (size_t i = 0; i < c.size(); i++) out << i + 1 << " " << fx_line(c[i]) << "\n";
+            if (c.empty()) out << "no fx on " << where << " (add one: " << (where == "master" ? "" : "track ") << where << " fx add <plugin>, see: plugin list)\n";
+            return;
+        }
+        const std::string& op = a[2];
+        bool show = a.size() == 3 && op != "add" && op != "rm" && op != "move" && op != "clear";
+        if (show) {  // one fx in detail
+            FxModel& f = c[effect(c, op)];
+            out << f.plugin << (f.bypass ? " [bypass]" : "") << " - " << plugin(f.plugin).desc->description << "\n";
+            param_lines(plugin(f.plugin), &f, out);
+            out << "change: " << (where == "master" ? "master " : "track " + where + " ") << op << " <param> <value> ...\n";
+            return;
+        }
+        if (a.size() == 4 && a[3] != "bypass" && a[3].find('=') == std::string::npos && op != "add" && op != "rm" && op != "move") {
+            FxModel& f = c[effect(c, op)];  // a param without a value: show it
             PluginLib& pl = plugin(f.plugin);
-            for (int i = 0; i < pl.desc->num_params; i++) f.params[pl.desc->params[i].id] = pl.desc->params[i].def;
-            f.id = model_.next_id++;
+            if (pl.param_index(a[3]) < 0) {
+                std::ostringstream ps;
+                param_lines(pl, &f, ps);
+                throw Error("plugin " + f.plugin + " has no param '" + a[3] + "', params:\n" + ps.str());
+            }
+            out << where << " " << fx_name(c, effect(c, op)) << " ";
+            param_line(pl.desc->params[pl.param_index(a[3])], &f, out);
+            return;
+        }
+        edited_ = true;
+        bool inst = has_instrument(where);  // fx 1 of a synth track is its instrument and stays first
+        auto keep_instrument = [&](size_t i) {
+            if (inst && i == 0) throw Error(c[0].plugin + " is the instrument of " + where + " (change it: track " + where + " synth <instrument>)");
+        };
+        if (op == "add") {
+            FxModel f = new_fx(need(a, 3, "plugin"), false);
             out << "fx " << where << " " << c.size() + 1 << " " << f.plugin << " added\n";
             set_params(f, a, 4, out);
             c.push_back(f);
         } else if (op == "rm") {
-            size_t i = slot(c, need(a, 3, "slot"));
+            size_t i = effect(c, need(a, 3, "effect"));
+            keep_instrument(i);
             out << "fx " << where << " " << c[i].plugin << " removed\n";
             c.erase(c.begin() + i);
         } else if (op == "clear") {
-            c.clear();
+            c.erase(c.begin() + inst, c.end());
             out << "fx " << where << " cleared\n";
         } else if (op == "move") {
-            size_t i = slot(c, need(a, 3, "slot"));
-            size_t to = (size_t)std::clamp((int)value(need(a, 4, "new slot"), 0), 1, (int)c.size()) - 1;
+            size_t i = effect(c, need(a, 3, "effect"));
+            keep_instrument(i);
+            size_t to = (size_t)std::clamp((int)value(need(a, 4, "position"), 0), 1 + inst, (int)c.size()) - 1;
             FxModel f = c[i];
             c.erase(c.begin() + i);
             c.insert(c.begin() + to, f);
             out << "fx " << where << " " << f.plugin << " moved to " << to + 1 << "\n";
         } else {
-            FxModel& f = c[slot(c, op)];
-            const std::string& what = need(a, 3, "'set' or 'bypass'");
-            if (what == "set") {
-                out << "fx " << where << " " << f.plugin << "\n";
-                set_params(f, a, 4, out);
-            } else if (what == "bypass") {
+            FxModel& f = c[effect(c, op)];
+            if (a[3] == "bypass") {
                 f.bypass = a.size() < 5 || a[4] == "on";
                 out << "fx " << where << " " << f.plugin << " bypass " << (f.bypass ? "on" : "off") << "\n";
-            } else throw Error("unknown fx op '" + what + "'");
+            } else {
+                out << "fx " << where << " " << f.plugin << "\n";
+                set_params(f, a, 3, out);
+            }
+        }
+    }
+
+    static std::string range(const tb_param_info& p) {
+        return fmt(p.min) + ".." + fmt(p.max) + " " + p.unit + ", default " + fmt(p.def);
+    }
+
+    // A param on one line; with `f`, its current value first.
+    static void param_line(const tb_param_info& p, const FxModel* f, std::ostream& out) {
+        out << p.id;
+        if (f) {
+            auto v = f->params.find(p.id);
+            auto n = f->synced.find(p.id);
+            out << " = " << (n != f->synced.end() ? n->second + " = " : "") << fmt(v == f->params.end() ? p.def : v->second);
+        }
+        out << "  (" << p.name << ": " << range(p) << (p.flags & TB_PARAM_SYNC ? ", or a note value: 1/8 1/4d 1/8t" : "") << ")\n";
+    }
+
+    static void param_lines(PluginLib& pl, const FxModel* f, std::ostream& out) {
+        for (int i = 0; i < pl.desc->num_params; i++) {
+            out << "  ";
+            param_line(pl.desc->params[i], f, out);
         }
     }
 
     void cmd_plugin(const Args& a, std::ostream& out) {
         const std::string& op = need(a, 1, "'list', 'info' or 'build'");
         if (op == "list") {
-            for (auto& [n, pl] : lib_.plugins) out << n << " - " << pl->desc->description << "\n";
+            for (auto& [n, pl] : lib_.plugins)
+                out << n << " - " << (pl->desc->note_on ? "(instrument) " : "") << pl->desc->description << "\n";
         } else if (op == "info") {
             PluginLib& pl = plugin(need(a, 2, "plugin"));
             out << pl.name << " - " << pl.desc->description << "\n";
-            for (int i = 0; i < pl.desc->num_params; i++) {
-                auto& p = pl.desc->params[i];
-                out << "  " << p.id << " (" << p.name << ") " << fmt(p.min) << ".." << fmt(p.max) << " " << p.unit
-                    << ", default " << fmt(p.def) << "\n";
-            }
+            param_lines(pl, nullptr, out);
         } else if (op == "build") {
             Args names(a.begin() + 2, a.end());
             if (names.empty())
@@ -798,7 +1936,8 @@ private:
 
     void cmd_render(const Args& a, std::ostream& out) {
         std::string path = out_path(need(a, 1, "file.wav"));
-        int bars = a.size() > 2 ? (int)value(a[2], 0) : model_.loop_bars;
+        int bars = a.size() > 2 ? (int)value(a[2], 0) : model_.loop_bars();
+        if (bars < 1) throw Error("bars must be at least 1");
         if (edited_) {  // render what this batch produced
             auto err = rt_->sync(model_);
             if (!err.empty()) throw Error(err);
@@ -806,6 +1945,7 @@ private:
         Runtime r(lib_, rt_->engine.sr);
         Model m = model_;
         m.playing = true;
+        m.jump_seq = 0;  // a fresh engine starts at the loop start
         if (auto err = r.sync(m); !err.empty()) throw Error(err);
 
         double frames = bars * STEPS_PER_BAR * (r.engine.sr * 60.0 / m.bpm / 4.0);
@@ -854,7 +1994,8 @@ private:
 
     std::string fx_line(const FxModel& f) {
         std::string s = f.plugin + (f.bypass ? " [bypass]" : "");
-        for (auto& [k, v, unit] : ordered(f)) s += " " + k + "=" + fmt(v) + (unit.size() <= 3 ? unit : "");
+        for (auto& [k, v, unit] : ordered(f))
+            s += " " + k + "=" + (f.synced.count(k) ? f.synced.at(k) : fmt(v) + (unit.size() <= 3 ? unit : ""));
         return s;
     }
 
@@ -879,25 +2020,39 @@ private:
                 return s + "]";
             };
             out << "{\"playing\":" << (model_.playing ? "true" : "false") << ",\"bpm\":" << fmt(model_.bpm)
-                << ",\"loop_bars\":" << model_.loop_bars << ",\"steps_per_bar\":" << STEPS_PER_BAR
+                << ",\"loop_bars\":" << model_.loop_bars() << ",\"steps_per_bar\":" << STEPS_PER_BAR
                 << ",\"position\":" << fmt(pos, 3) << ",\"free_step\":" << rt_->engine.free_step.load() << ",\"master\":{\"gain_db\":" << fmt(model_.master_db)
                 << ",\"peak_db\":" << db_json(rt_->master_peak()) << ",\"fx\":" << fx_json(model_.master_fx)
-                << "},\"tracks\":[";
+                << "},\"view\":\"" << (model_.song_view ? "song" : "pattern") << "\",\"pattern\":" << model_.cur + 1
+                << ",\"patterns\":[";
+            for (size_t i = 0; i < model_.patterns.size(); i++)
+                out << (i ? "," : "") << "{\"name\":" << json_str(model_.patterns[i].name) << ",\"bars\":" << model_.patterns[i].bars << "}";
+            out << "],\"song\":[";  // the pattern (1-based) in each bar, 0 = none
+            for (size_t b = 0; b < model_.song.size(); b++) out << (b ? "," : "") << model_.song[b] + 1;
+            out << "],\"song_loop\":[" << model_.loop_from << "," << model_.loop_to << "],\"song_loop_on\":"
+                << (model_.loop_on() ? "true" : "false") << ",\"tracks\":[";
             for (size_t i = 0; i < model_.tracks.size(); i++) {
                 auto& t = model_.tracks[i];
                 out << (i ? "," : "") << "{\"index\":" << i + 1 << ",\"name\":" << json_str(t.name)
-                    << ",\"sample\":" << json_str(t.sample) << ",\"pattern\":" << json_str(t.pattern)
+                    << ",\"kind\":" << json_str(t.kind) << ",\"channel\":" << t.channel << ",\"root\":" << json_str(note_name(t.root))
+                    << ",\"sample\":" << json_str(t.sample) << ",\"pattern\":" << json_str(cur(t).pattern)
                     << ",\"gain_db\":" << fmt(t.gain_db) << ",\"pan\":" << fmt(t.pan) << ",\"pitch\":" << fmt(t.pitch)
-                    << ",\"nudge\":[" << join(t.nudge, ",") << "],\"choke\":" << t.choke << ",\"free\":" << (t.free ? "true" : "false")
+                    << ",\"nudge\":[" << join(cur(t).nudge, ",") << "],\"choke\":" << t.choke << ",\"free\":" << (t.free ? "true" : "false")
                     << ",\"mute\":" << (t.mute ? "true" : "false") << ",\"solo\":" << (t.solo ? "true" : "false")
-                    << ",\"peak_db\":" << db_json(rt_->track_peak(t.id)) << ",\"fx\":" << fx_json(t.fx) << "}";
+                    << ",\"peak_db\":" << db_json(rt_->track_peak(t.id)) << ",\"fx\":" << fx_json(t.fx) << ",\"locks\":[";
+                for (size_t j = 0; j < cur(t).locks.size(); j++)
+                    out << (j ? "," : "") << "{\"step\":" << cur(t).locks[j].step + 1 << ",\"param\":" << json_str(lock_name(t, cur(t).locks[j].target))
+                        << ",\"value\":" << fmt(cur(t).locks[j].value, 4) << ",\"cond\":" << json_str(cur(t).locks[j].cond) << "}";
+                out << "]}";
             }
             out << "],\"lfos\":[";
             for (size_t i = 0; i < model_.lfos.size(); i++) {
                 auto& l = model_.lfos[i];
                 out << (i ? "," : "") << "{\"name\":" << json_str(l.name) << ",\"shape\":" << json_str(l.shape)
                     << ",\"rate\":" << json_str(l.rate) << ",\"depth\":" << fmt(l.depth) << ",\"phase\":" << fmt(l.phase)
-                    << ",\"reset\":" << (l.reset ? "true" : "false") << ",\"value\":" << fmt(rt_->lfo_value(l.id), 3)
+                    << ",\"reset\":" << (l.reset ? "true" : "false") << ",\"trigger\":" << json_str(trigger_name(l))
+                    << ",\"oneshot\":" << (l.oneshot ? "true" : "false") << ",\"polarity\":" << (l.uni ? "\"uni\"" : "\"bi\"")
+                    << ",\"value\":" << fmt(rt_->lfo_value(l.id), 3)
                     << ",\"routes\":[";
                 for (size_t j = 0; j < l.routes.size(); j++)
                     out << (j ? "," : "") << "{\"target\":" << json_str(target_name(model_, l.routes[j].target))
@@ -908,58 +2063,94 @@ private:
             return;
         }
         out << (model_.playing ? "playing" : "stopped") << "  " << fmt(model_.bpm) << " bpm  loop "
-            << model_.loop_bars << " bar" << (model_.loop_bars > 1 ? "s" : "") << "  pos " << pos_str(pos)
-            << "  engine " << (backend_jack ? "jack" : "offline") << " " << (int)rt_->engine.sr << " Hz\n";
+            << model_.loop_bars() << " bar" << (model_.loop_bars() > 1 ? "s" : "") << "  pos " << pos_str(pos)
+            << "  engine " << (backend_jack ? "jack" : "offline") << " " << (int)rt_->engine.sr << " Hz  "
+            << (model_.song_view ? "song view" : "pattern view") << ", pattern " << model_.cur + 1 << " " << model_.patterns[model_.cur].name << "\n";
+        if (!model_.song.empty()) cmd_song({"song"}, out);
         out << "master  gain " << fmt(model_.master_db, 1) << " dB  peak " << db_str(rt_->master_peak()) << " dB"
             << (rt_->master_peak() > 1 ? "  CLIP" : "") << "\n";
         for (size_t i = 0; i < model_.master_fx.size(); i++)
             out << "    fx " << i + 1 << " " << fx_line(model_.master_fx[i]) << "\n";
         for (size_t i = 0; i < model_.tracks.size(); i++) {
             auto& t = model_.tracks[i];
-            out << i + 1 << " " << t.name << "  " << (t.sample.empty() ? "(no sample)" : fs::path(t.sample).filename().string())
+            std::string source = t.kind == "synth" ? "synth " + (t.fx.empty() ? "?" : t.fx[0].plugin)
+                               : t.kind == "midi" ? "midi ch " + std::to_string(t.channel)
+                               : t.sample.empty() ? "(no sample)" : sample_label(t.sample);
+            out << i + 1 << " " << t.name << "  " << source << (t.root != 60 ? "  note " + note_name(t.root) : "")
                 << "  gain " << fmt(t.gain_db, 1) << " dB  pan " << fmt(t.pan) << "  pitch " << fmt(t.pitch)
                 << (t.mute ? "  MUTE" : "") << (t.solo ? "  SOLO" : "") << "  peak " << db_str(rt_->track_peak(t.id))
                 << " dB" << (t.choke ? "  choke " + std::to_string(t.choke) : "") << (t.free ? "  FREE" : "") << "\n    pattern "
-                << (t.pattern.empty() ? "(empty)" : t.pattern) << (t.nudge.empty() ? "" : "  nudge " + join(t.nudge)) << "\n";
+                << (cur(t).pattern.empty() ? "(empty)" : cur(t).pattern) << (cur(t).nudge.empty() ? "" : "  nudge " + join(cur(t).nudge)) << "\n";
             for (size_t j = 0; j < t.fx.size(); j++) out << "    fx " << j + 1 << " " << fx_line(t.fx[j]) << "\n";
+            for (auto& l : cur(t).locks) out << "    step " << pos_str(l.step) << " " << lock_line(t, l) << "\n";
         }
         for (auto& l : model_.lfos) {
             out << "lfo " << l.name << "  " << l.shape << " " << l.rate << "  depth " << fmt(l.depth) << "  phase "
-                << fmt(l.phase) << (l.reset ? "  reset" : "") << "  value " << fmt(rt_->lfo_value(l.id)) << "\n";
+                << fmt(l.phase) << " " << lfo_modes(l) << "  value " << fmt(rt_->lfo_value(l.id)) << "\n";
             for (auto& r : l.routes) out << "    -> " << target_name(model_, r.target) << " " << fmt(r.amount) << "\n";
         }
     }
 
     std::string serialize() {
         std::ostringstream o;
-        auto fx = [&](const std::string& where, const std::vector<FxModel>& c) {
+        // fx 1 of a synth track is its instrument: created by track add, only its params are set
+        auto fx = [&](const std::string& where, const std::vector<FxModel>& c, bool instrument = false) {
             for (size_t i = 0; i < c.size(); i++) {
-                o << "fx " << where << " add " << c[i].plugin;
-                for (auto& [k, v, unit] : ordered(c[i])) o << " " << k << "=" << fmt(v, 4);
+                o << where << (instrument && i == 0 ? " fx 1" : " fx add " + c[i].plugin);
+                for (auto& [k, v, unit] : ordered(c[i])) o << " " << k << "=" << (c[i].synced.count(k) ? c[i].synced.at(k) : fmt(v, 4));
                 o << "\n";
-                if (c[i].bypass) o << "fx " << where << " " << i + 1 << " bypass on\n";
+                if (c[i].bypass) o << where << " fx " << i + 1 << " bypass on\n";
             }
         };
-        o << "# tty_beats project\ntempo " << fmt(model_.bpm, 3) << "\nloop " << model_.loop_bars << "\nmaster gain "
+        // a pattern's steps, then its locks (they need the effects, so they come later)
+        auto steps = [&](const TrackModel& t, size_t i) {
+            if (!t.steps[i].pattern.empty()) o << "track " << t.name << " pattern " << quote(t.steps[i].pattern) << "\n";
+            if (!t.steps[i].nudge.empty()) o << "track " << t.name << " nudge " << join(t.steps[i].nudge) << "\n";
+        };
+        auto locks = [&](const TrackModel& t, size_t i) {
+            for (auto& l : t.steps[i].locks)
+                o << "track " << t.name << " step " << l.step + 1 << " " << lock_name(t, l.target) << " " << fmt(l.value, 4)
+                  << (l.cond.empty() ? "" : " {" + l.cond + "}") << "\n";
+        };
+        o << "# tty_beats project\ntempo " << fmt(model_.bpm, 3) << "\nloop " << model_.patterns[0].bars << "\nmaster gain "
           << fmt(model_.master_db, 2) << "\n";
+        if (model_.patterns[0].name != "p1") o << "pattern rename 1 " << model_.patterns[0].name << "\n";
         fx("master", model_.master_fx);
         for (auto& t : model_.tracks) {
-            o << (t.free ? "\ntrack add free " : "\ntrack add ") << t.name << " " << quote(t.sample) << "\n";
-            if (!t.pattern.empty()) o << "track " << t.name << " pattern " << quote(t.pattern) << "\n";
+            o << (t.free ? "\ntrack add free " : "\ntrack add ") << t.name << " "
+              << (t.kind == "synth" ? "synth " + (t.fx.empty() ? "" : t.fx[0].plugin)
+                  : t.kind == "midi" ? "midi " + std::to_string(t.channel) : quote(t.sample)) << "\n";
+            if (t.root != 60) o << "track " << t.name << " note " << note_name(t.root) << "\n";
+            steps(t, 0);
             if (t.gain_db) o << "track " << t.name << " gain " << fmt(t.gain_db, 2) << "\n";
             if (t.pan) o << "track " << t.name << " pan " << fmt(t.pan, 3) << "\n";
             if (t.pitch) o << "track " << t.name << " pitch " << fmt(t.pitch, 3) << "\n";
-            if (!t.nudge.empty()) o << "track " << t.name << " nudge " << join(t.nudge) << "\n";
             if (t.choke) o << "track " << t.name << " choke " << t.choke << "\n";
             if (t.mute) o << "track " << t.name << " mute\n";
             if (t.solo) o << "track " << t.name << " solo\n";
-            fx(t.name, t.fx);
+            fx("track " + t.name, t.fx, t.kind == "synth");
+            locks(t, 0);
         }
+        for (size_t i = 1; i < model_.patterns.size(); i++) {
+            o << "\npattern add " << model_.patterns[i].name << "\nloop " << model_.patterns[i].bars << "\n";
+            for (auto& t : model_.tracks) steps(t, i), locks(t, i);
+        }
+        if (model_.patterns.size() > 1) o << "switch " << model_.patterns[model_.cur].name << "\n";
+        for (size_t b = 0; b < model_.song.size();) {
+            size_t e = b;
+            while (e + 1 < model_.song.size() && model_.song[e + 1] == model_.song[b]) e++;
+            if (model_.song[b] >= 0) o << "song set " << model_.patterns[model_.song[b]].name << " " << b + 1 << " " << e + 1 << "\n";
+            b = e + 1;
+        }
+        if (model_.loop_from != 1 || model_.loop_to != 4) o << "loop " << model_.loop_from << " " << model_.loop_to << "\n";
         for (auto& l : model_.lfos) {
             o << "\nlfo add " << l.name << " " << l.shape << " " << l.rate << "\n";
             if (l.depth != 1) o << "lfo " << l.name << " depth " << fmt(l.depth, 4) << "\n";
             if (l.phase) o << "lfo " << l.name << " phase " << fmt(l.phase, 2) << "\n";
             if (l.reset) o << "lfo " << l.name << " reset on\n";
+            if (l.trigger) o << "lfo " << l.name << " trigger " << trigger_name(l) << "\n";
+            if (l.oneshot) o << "lfo " << l.name << " oneshot on\n";
+            if (l.uni) o << "lfo " << l.name << " polarity uni\n";
         }
         for (auto& l : model_.lfos)  // after all LFOs exist, routes may point at any of them
             for (auto& r : l.routes)
@@ -973,18 +2164,101 @@ private:
     std::vector<Model> undo_, redo_;
     std::string project_, cwd_;
     bool edited_ = false, transport_ = false;
+    bool changed_ = false;  // undo or redo ran in this request
+    bool clean_ = false;    // the request saved or loaded the project
+    bool dirty_ = false;    // the state differs from the last save or load
+    int macro_depth_ = 0;
+    std::vector<std::string>* load_warnings_ = nullptr;  // set while a project loads
+    bool param_gone_ = false;                            // the last target named a plugin param that does not exist
 
 public:
     bool backend_jack = false;
+
+    // When tbd ends, work that was not saved goes to projects/last_unsaved.tb, so a quit never loses it.
+    // Returns the file, "" if there was nothing to save.
+    std::string save_unsaved() {
+        if (!dirty_) return "";
+        std::string p = g_root + "/projects/last_unsaved.tb";
+        std::ofstream f(p);
+        if (!f) return "";
+        f << serialize();
+        return f ? p : "";
+    }
+
+    // Everything a controller should know before its first command (tbd --context): the help with the
+    // macros, every plugin with its params, the samples and the projects. Markdown.
+    std::string context() {
+        std::string reply, out = "## Commands\n\n```\n";
+        auto run = [&](const Args& a) {
+            request(g_root, a, reply);
+            return reply;
+        };
+        out += run({"help"}) + "```\n\n## Plugins\n\n```\n";
+        for (auto& [name, pl] : lib_.plugins) out += run({"plugin", "info", name}) + "\n";
+        out += "```\n\n## Samples (below samples/; the extension may be left out where the name is unique)\n\n";
+        for (auto& [label, info] : choices("sample")) out += label + "\n";
+        out += "\n## Projects (`load <name>`)\n\n";
+        if (fs::is_directory(g_root + "/projects")) {
+            std::vector<std::string> names;
+            for (auto& e : fs::directory_iterator(g_root + "/projects")) names.push_back(e.path().stem().string());
+            std::sort(names.begin(), names.end());
+            for (auto& n : names) out += n + "\n";
+        }
+        return out;
+    }
+
+    // What the TUI's popup menus offer: samples, instruments or effects, with a description.
+    Items choices(const std::string& kind) {
+        Items r;
+        if (kind == "sample") {  // names without the extension where that is unambiguous
+            auto files = sample_files();
+            for (auto& f : files) r.emplace_back(sample_label(f, files), "");
+            return r;
+        }
+        if (kind.starts_with("lock ")) {  // what `track <t> step <pos> <param>` can set, named as there
+            size_t n = std::strtoul(kind.c_str() + 5, nullptr, 10);
+            if (n < 1 || n > model_.tracks.size()) return r;
+            const std::string& name = model_.tracks[n - 1].name;
+            for (auto& [target, info] : all_targets())
+                if (target.starts_with(name + " ")) r.emplace_back(target.substr(name.size() + 1), info);
+            return r;
+        }
+        if (kind.starts_with("fx ")) {  // "fx <track number|master> <position>": the effect's params with value and range
+            std::istringstream in(kind.substr(3));
+            std::string owner, pos;
+            in >> owner >> pos;
+            try {
+                FxModel& f = chain(owner)[effect(chain(owner), pos)];
+                PluginLib& pl = plugin(f.plugin);
+                for (int i = 0; i < pl.desc->num_params; i++) {
+                    auto& p = pl.desc->params[i];
+                    auto v = f.params.find(p.id);
+                    auto n = f.synced.find(p.id);
+                    r.emplace_back(p.id, "= " + (n != f.synced.end() ? n->second : fmt(v == f.params.end() ? p.def : v->second)) + "  (" + p.name + ": " + range(p) + ")");
+                }
+            } catch (Error&) {
+            }
+            return r;
+        }
+        for (auto& [n, pl] : lib_.plugins)
+            if ((pl->desc->note_on != nullptr) == (kind == "instrument")) r.emplace_back(n, pl->desc->description);
+        return r;
+    }
 };
 
 // ---------------------------------------------------------------- audio backends
 
 static jack_port_t* g_ports[2];
+static jack_port_t* g_midi;
 
 static int jack_process(jack_nframes_t n, void* arg) {
+    static MidiOut midi;
+    midi.count = 0;
     auto* e = static_cast<Engine*>(arg);
-    e->process((float*)jack_port_get_buffer(g_ports[0], n), (float*)jack_port_get_buffer(g_ports[1], n), (int)n);
+    e->process((float*)jack_port_get_buffer(g_ports[0], n), (float*)jack_port_get_buffer(g_ports[1], n), (int)n, &midi);
+    void* buf = jack_port_get_buffer(g_midi, n);
+    jack_midi_clear_buffer(buf);
+    for (int i = 0; i < midi.count; i++) jack_midi_event_write(buf, midi.events[i].frame, midi.events[i].data, 3);
     return 0;
 }
 
@@ -1067,8 +2341,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--offline") offline = true;
-        else if (a == "-h" || a == "--help") {
-            std::cout << "usage: tbd [--offline] [project.tb]\n";
+        else if (a == "--context") {
+            Daemon d(48000);
+            std::cout << d.context();
+            return 0;
+        } else if (a == "-h" || a == "--help") {
+            std::cout << "usage: tbd [--offline] [project.tb]\n       tbd --context    print the help, plugins, samples and projects as markdown\n";
             return 0;
         } else project = a;
     }
@@ -1112,12 +2390,18 @@ int main(int argc, char** argv) {
     if (jc) {
         g_ports[0] = jack_port_register(jc, "out_L", JACK_DEFAULT_AUDIO_TYPE, JackPortIsOutput, 0);
         g_ports[1] = jack_port_register(jc, "out_R", JACK_DEFAULT_AUDIO_TYPE, JackPortIsOutput, 0);
+        g_midi = jack_port_register(jc, "midi_out", JACK_DEFAULT_MIDI_TYPE, JackPortIsOutput, 0);
         jack_set_process_callback(jc, jack_process, &d.engine());
         jack_activate(jc);
         if (const char** phys = jack_get_ports(jc, nullptr, JACK_DEFAULT_AUDIO_TYPE, JackPortIsPhysical | JackPortIsInput)) {
             for (int i = 0; i < 2 && phys[i]; i++) jack_connect(jc, jack_port_name(g_ports[i]), phys[i]);
             jack_free(phys);
         }
+        // MIDI out goes to the first hardware MIDI input (e.g. the sound card's MIDI out jack)
+        const char** phys = jack_get_ports(jc, nullptr, JACK_DEFAULT_MIDI_TYPE, JackPortIsPhysical | JackPortIsInput);
+        if (phys && phys[0] && jack_connect(jc, jack_port_name(g_midi), phys[0]) == 0) notes += std::string("midi out -> ") + phys[0] + "\n";
+        else notes += "midi out: no hardware MIDI port found, connect tty_beats:midi_out yourself (qpwgraph)\n";
+        if (phys) jack_free(phys);
         d.backend_jack = true;
     } else {
         offline_thread = std::thread(offline_loop, &d.engine(), &run);
@@ -1138,14 +2422,19 @@ int main(int argc, char** argv) {
         std::unique_ptr<Tui> tui;
         if (isatty(0) && isatty(1)) {
             tui = std::make_unique<Tui>();
+            tui->choices = [&d](const std::string& kind) { return d.choices(kind); };
             tui->log(notes, ok ? Tui::INFO : Tui::ERROR);
         } else {
             std::cerr << notes;
         }
         run_loop(d, lfd, tui.get());
     }
+    if (auto saved = d.save_unsaved(); !saved.empty()) std::cerr << "tbd: unsaved changes saved to " << fs::path(saved).lexically_relative(g_root).string() << " (load last_unsaved)\n";
 
     if (jc) {
+        std::string reply;
+        d.request(fs::current_path(), {"pause"}, reply);  // the next cycles end all notes (no hanging MIDI notes)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
         jack_deactivate(jc);
         jack_client_close(jc);
     } else {

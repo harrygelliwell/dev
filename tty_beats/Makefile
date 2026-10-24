@@ -16,10 +16,17 @@ build/gensamples: tools/gensamples.cpp | build
 samples: build/gensamples
 	build/gensamples samples
 
+# Unit tests of the engine's parsers and MIDI output; `make test` runs everything on a private copy of the tree
+build/unit: tests/unit.cpp src/engine.cpp src/model.cpp src/*.h include/tb_plugin.h | build
+	$(CXX) $(CXXFLAGS) tests/unit.cpp src/engine.cpp src/model.cpp -o $@ -lsndfile -ldl -pthread
+
+test:
+	tests/run.sh
+
 build:
 	mkdir -p build
 
 clean:
 	rm -rf build
 
-.PHONY: all samples clean
+.PHONY: all samples clean test

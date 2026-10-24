@@ -1,0 +1,25 @@
+# tty_beats macros - reloaded automatically when this file changes.
+#
+#   macro <pattern>      like a help line: words, <name> binds a word (<name:track>
+#                        also lists tracks in hints, likewise :lfo :effect :sample),
+#     <command>          [name=default] is optional; $name inserts the value.
+#     -<command>         a leading - ignores the command's error
+#   end
+#
+# '#' lines directly above a macro are its description in `help`.
+# If several macros match, the one with the most literal words wins.
+
+# each hit of src ducks the gain of dst, recovering over length
+macro track <src:track> sidechain <dst:track> [db=-10] [length=1/8]
+    -lfo rm sc_$src_$dst
+    lfo add sc_$src_$dst sawdown $length
+    lfo sc_$src_$dst trigger $src
+    lfo sc_$src_$dst oneshot on
+    lfo sc_$src_$dst polarity uni
+    lfo sc_$src_$dst to $dst gain $db
+end
+
+# removes the sidechain of src on dst
+macro track <src:track> sidechain <dst:track> off
+    lfo rm sc_$src_$dst
+end

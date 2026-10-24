@@ -1,34 +1,47 @@
-# tty_beats demo loop - load with: tb load projects/demo.tb
+# tty_beats project
 tempo 124
-loop 2
+loop 4
 master gain -1
-fx master add comp threshold=-10 ratio=2 attack=20 release=150 knee=6 makeup=1
+master fx add comp threshold=-10 ratio=2 attack=20 release=150 knee=6 makeup=1 mix=100
 
 track add kick kick.wav
 track kick pattern "X...x...X...x... X...x...X...x.x."
 track kick gain -6
 
 track add clap clap.wav
-track clap pattern "....X.......X..."
+track clap pattern ....X.......X...
 track clap gain -9
-fx clap add delay time=242 feedback=25 mix=15 pingpong=1 damp=5000
+track clap fx add delay time=242 feedback=25 mix=15 pingpong=1 damp=5000
 
 track add hat hat.wav
-track hat pattern "..x...x...x...xo"
+track hat pattern "x.o.x.x[3].x.oxx.x[4]. x.x.x[2].x.x.x[3]xx[6].x[8]{75%}x[4]"
 track hat gain -12
 track hat pan 0.25
-track hat nudge 0 10
 track hat choke 1
+track hat step 31 pitch 3
+track hat step 32 pitch -2
 
 track add openhat openhat.wav
-track openhat pattern "......X......o.."
+track openhat pattern ......X......o..
 track openhat gain -18
 track openhat pan -0.2
 track openhat choke 1
 
 track add bass bass_c2.wav
-track bass pattern "..X...x...X.o.x."
-track bass pitch -3
+track bass pattern "..X...x...X.o.x. ..X...x...X.o.x. ..X...x...X.o.x. ..X...x...X.o.x."
 track bass gain -8
-fx bass add drive drive=9 tone=4000
-fx bass add filter mode=0 cutoff=900 reso=25
+track bass pitch -8
+track bass fx add drive drive=9 tone=4000 output=0 mix=100
+track bass fx add filter mode=0 cutoff=900 reso=25 mix=100
+track bass step 57 pitch -5
+track bass step 58 pitch -5
+track bass step 59 pitch -5
+track bass step 60 pitch -5
+track bass step 61 pitch -5
+track bass step 62 pitch -5
+track bass step 63 pitch -5
+track bass step 64 pitch -5
+
+track add free lead synth poly
+track lead pattern x:e3,g4(1).....
+track lead fx 1 osc2=0 detune=8 mix=50 cutoff=1200 reso=80 env=50 attack=5 decay=100 sustain=60 release=250 gain=-6 wave1=0 wave2=0

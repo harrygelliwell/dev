@@ -1,3 +1,5 @@
 build/
 .tb.sock
 *.wav.tmp
+__pycache__/
+projects/last_unsaved.tb

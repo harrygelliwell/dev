@@ -8,21 +8,9 @@
 struct FxModel {
     int id = 0;
     std::string plugin;
-    std::map<std::string, float> params;  // param id -> value
+    std::map<std::string, float> params;        // param id -> value
+    std::map<std::string, std::string> synced;  // param id -> note value (1/8), converted with the tempo
     bool bypass = false;
-};
-
-struct TrackModel {
-    int id = 0;
-    std::string name;
-    std::string sample;   // path as given by the user
-    std::string pattern;       // step string, see parse_pattern()
-    std::vector<float> nudge;  // microtiming per step in % of a 16th (-50..50), repeats like the pattern
-    float gain_db = 0, pan = 0, pitch = 0;
-    int choke = 0;  // choke group, 0 = off; a hit cuts all voices of its group
-    bool free = false;  // runs on its own length, ignores the loop (reset only by stop/rewind)
-    bool mute = false, solo = false;
-    std::vector<FxModel> fx;
 };
 
 // Modulation target: a track, master or LFO parameter, or a plugin parameter.
@@ -34,6 +22,37 @@ struct ModTarget {
     bool operator==(const ModTarget&) const = default;
 };
 
+// Parameter lock: while this step's hit sounds (until the track's next hit) the
+// target - a param of the track or its effects - has this value.
+struct Lock {
+    int step = 0;  // pattern step, 0-based
+    ModTarget target;
+    float value = 0;
+    std::string cond;  // "", "4" (every 4th time) or "25%"
+};
+
+// A track's steps in one pattern.
+struct TrackSteps {
+    std::string pattern;       // step string, see parse_pattern()
+    std::vector<float> nudge;  // microtiming per step in % of a 16th (-50..50), repeats like the pattern
+    std::vector<Lock> locks;
+};
+
+struct TrackModel {
+    int id = 0;
+    std::string name;
+    std::string kind = "sample";  // sample | synth (fx[0] is the instrument) | midi
+    int channel = 1;              // midi: 1..16
+    int root = 60;                // note of an x without one (c4); samples play at this pitch
+    std::string sample;   // path as given by the user
+    std::vector<TrackSteps> steps;  // one per Model::patterns
+    float gain_db = 0, pan = 0, pitch = 0;
+    int choke = 0;  // choke group, 0 = off; a hit cuts all voices of its group
+    bool free = false;  // runs on its own length, ignores the loop (reset only by stop/rewind)
+    bool mute = false, solo = false;
+    std::vector<FxModel> fx;
+};
+
 struct Route {
     ModTarget target;
     float amount = 0;  // in the target's units (octaves for an LFO's rate)
@@ -43,13 +62,28 @@ struct LfoModel {
     int id = 0;
     std::string name, shape = "sine", rate = "1/4";  // see parse_shape(), parse_rate()
     float depth = 1, phase = 0;
-    bool reset = false;  // restart at every loop start
+    bool reset = false;    // restart at every loop start
+    int trigger = 0;       // track id: restart on each of its hits, 0 = off
+    bool oneshot = false;  // one cycle per restart, then hold the end value
+    bool uni = false;      // output 0..1 instead of -1..1
     std::vector<Route> routes;
 };
 
+// A pattern is the steps of all tracks (TrackModel::steps[i]) plus a length.
+struct PatternModel {
+    std::string name;
+    int bars = 1;
+};
+
+constexpr int MAX_SONG_BARS = 256;
+
 struct Model {
     double bpm = 120;
-    int loop_bars = 1;
+    std::vector<PatternModel> patterns{{"p1", 1}};
+    int cur = 0;  // the pattern being edited and, in the pattern view, played
+    // Song: the pattern in each bar (-1 = none) and the loop markers (bars, inclusive).
+    std::vector<int> song;
+    int loop_from = 1, loop_to = 4;
     float master_db = 0;
     std::vector<TrackModel> tracks;
     std::vector<FxModel> master_fx;
@@ -59,9 +93,25 @@ struct Model {
     // Transport: not part of undo history.
     bool playing = false;
     unsigned rewind = 0;  // bumped to jump back to the loop start
+    bool song_view = false;  // plays the song instead of the current pattern
+    unsigned jump_seq = 0;   // bumped to move the playhead to jump_step
+    int jump_step = 0;
+
+    int bars() const { return patterns[cur].bars; }
+    // Markers on the same bar: the loop is off, the song plays through (the markers stay).
+    bool loop_on() const { return loop_from != loop_to; }
+    // Bars (0-based, end exclusive) the song view plays: the loop, or the whole arrangement.
+    int song_lo() const { return loop_on() ? loop_from - 1 : 0; }
+    int song_hi() const { return loop_on() ? loop_to : std::max(1, (int)song.size()); }
+    // Bars of one pass: the pattern, or in the song view the loop (or the whole song).
+    int loop_bars() const { return song_view ? song_hi() - song_lo() : bars(); }
 };
 
 constexpr int STEPS_PER_BAR = 16;
 
-// "bass.filter.cutoff" style name of a target, "" if it no longer resolves.
+// How an effect slot is called in commands and listings: its plugin, or its position (1-based) if
+// another slot has the same plugin.
+std::string fx_name(const std::vector<FxModel>& chain, size_t i);
+
+// "bass filter cutoff" style name of a target, "" if it no longer resolves.
 std::string target_name(const Model& m, const ModTarget& t);

@@ -1,12 +1,12 @@
 // Stereo feedback delay with optional ping-pong and a damping lowpass.
-// Time is in ms; at 120 bpm a 1/8 note is 250 ms (60000 / bpm / 2).
+// Time in ms or as a note value (1/8, 1/4d) that follows the tempo.
 #include "tb_plugin.h"
 #include <cmath>
 #include <vector>
 
 enum { TIME, FEEDBACK, MIX, PINGPONG, DAMP, NP };
 static const tb_param_info params[] = {
-    {"time", "Time", "ms", 1, 2000, 375},
+    {"time", "Time", "ms", 1, 4000, 375, TB_PARAM_SYNC},
     {"feedback", "Feedback", "%", 0, 95, 35},
     {"mix", "Mix", "%", 0, 100, 25},
     {"pingpong", "Ping-pong", "0=off 1=on", 0, 1, 0},
@@ -25,7 +25,7 @@ static void* create(float sr, int) {
     auto* s = new Delay;
     s->sr = sr;
     for (int i = 0; i < NP; i++) s->v[i] = params[i].def;
-    for (auto& b : s->buf) b.assign((size_t)(sr * 2.1f), 0.f);
+    for (auto& b : s->buf) b.assign((size_t)(sr * 4.1f), 0.f);
     s->time = s->v[TIME] * 0.001f * sr;
     return s;
 }

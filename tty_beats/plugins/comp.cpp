@@ -8,7 +8,7 @@ static const tb_param_info params[] = {
     {"threshold", "Threshold", "dB", -60, 0, -18},
     {"ratio", "Ratio", "ratio", 1, 20, 4},
     {"attack", "Attack", "ms", 0.1f, 200, 10},
-    {"release", "Release", "ms", 5, 2000, 120},
+    {"release", "Release", "ms", 5, 2000, 120, TB_PARAM_SYNC},
     {"knee", "Knee", "dB", 0, 24, 6},
     {"makeup", "Makeup", "dB", -12, 24, 0},
     {"mix", "Mix (parallel)", "%", 0, 100, 100},

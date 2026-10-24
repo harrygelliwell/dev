@@ -1,0 +1,37 @@
+# tty_beats project
+tempo 124
+loop 2
+master gain 0
+master fx add comp threshold=-10 ratio=2 attack=20 release=150 knee=6 makeup=1 mix=100
+
+track add kick kick909.wav
+track kick pattern "X...x...X...x... X...x...X...x.x."
+track kick gain -6
+
+track add clap clap.wav
+track clap pattern ....X.......X...
+track clap gain -9
+track clap fx add delay time=242 feedback=25 mix=15 pingpong=1 damp=5000
+
+track add hat hat.wav
+track hat pattern ..x...x...x...xo
+track hat gain -12
+track hat pan 0.25
+track hat nudge 0 10
+track hat choke 1
+
+track add openhat openhat.wav
+track openhat pattern ......X......o..
+track openhat gain -18
+track openhat pan -0.2
+track openhat choke 1
+
+track add bass bass_c2.wav
+track bass pattern "..X...x...X.o.x. ..X...x...X.o.x."
+track bass gain -8
+track bass pitch -3
+track bass fx add drive drive=9 tone=4000 output=0 mix=100
+track bass fx add filter mode=0 cutoff=900 reso=25 mix=100
+track bass step 13 pitch -2
+track bass step 22 pitch 4
+track bass step 23 pitch 4

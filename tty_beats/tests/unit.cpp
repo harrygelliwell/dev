@@ -1,6 +1,7 @@
 // Unit tests for the engine's parsers and its MIDI output (which needs no JACK to test).
 // The rest of tty_beats is tested through the daemon, see tests/test_*.py.
 #include "../src/engine.h"
+#include "../src/util.h"
 
 #include <atomic>
 #include <cmath>
@@ -68,12 +69,13 @@ static std::vector<Step> parse(const std::string& p, std::string& err) {
 
 static void test_parse_pattern() {
     std::string err;
-    // velocities: . rest, x hit, X accent, o ghost, 1-9
+    // velocities: . rest, x hit, X accent, o ghost (a hit, flagged), _ silent step (no velocity, but not a rest), 1-9
     auto v = parse(".-_xXo159", err);
     CHECK(err.empty() && v.size() == 9);
     CHECK(v[0].vel == 0 && v[1].vel == 0 && v[2].vel == 0);
-    CHECK(v[3].vel > v[5].vel && v[4].vel == 1.f);  // accent > hit > ghost
-    CHECK(v[3].vel < 1.f && v[5].vel > 0);
+    CHECK(v[3].vel < 1.f && v[4].vel == 1.f && v[3].vel > 0);  // accent > hit
+    CHECK(v[5].ghost && v[5].vel == v[3].vel && !v[5].silent && !v[3].ghost);
+    CHECK(v[2].silent && !v[2].ghost && !v[0].silent && !v[1].silent && !v[3].silent);
     CHECK_NEAR(v[6].vel, 1 / 9.0, 1e-6);
     CHECK_NEAR(v[8].vel, 1.0, 1e-6);
     CHECK(v[3].repeats == 1 && v[3].notes.empty() && v[3].len == 0 && v[3].len_ms == 0 && v[3].nudge == 0);
@@ -285,13 +287,14 @@ static void test_midi_notes() {
     }
     CHECK(ev.size() == 4);
 
-    // velocity: X = 127, o ghost, digit n -> n/9
-    ev = play_midi(midi_model("X.o.5."), 6, lib);
+    // velocity: X = 127, digit n -> n/9; _ is silent: it only ends the held note
+    ev = play_midi(midi_model("X._.5."), 6, lib);
     CHECK(ev.size() >= 3 && ev[0].vel == 127);
     std::vector<int> vels;
     for (auto& e : ev)
         if (e.status == 0x92) vels.push_back(e.vel);
-    CHECK((vels == std::vector<int>{127, 51, 71}));  // 0.4 * 127 = 50.8, 5/9 * 127 = 70.6
+    CHECK((vels == std::vector<int>{127, 71}));  // 5/9 * 127 = 70.6
+    CHECK(ev.size() >= 2 && ev[1].status == 0x82 && ev[1].frame == 2 * STEP);
 
     // x without a note plays the track's root; the channel is the track's
     ev = play_midi(midi_model("x...", 16), 2, lib);
@@ -448,7 +451,21 @@ static void test_audio_thread_does_not_allocate() {
     CHECK(run(100) == 0);  // stopped
 }
 
+// Shift+Alt+Up/Down lands on the next round value, also for floats that sit a hair off it (0.3f, 119.99999).
+static void test_snap() {
+    CHECK_NEAR(snap_step(0.3f, 0.1, -1), 0.2, 1e-9);
+    CHECK_NEAR(snap_step(0.3f, 0.1, 1), 0.4, 1e-9);
+    CHECK_NEAR(snap_step(3.0000002f, 0.1f, -1), 2.9, 1e-6);
+    CHECK_NEAR(snap_step(119.99999, 10, 1), 130, 1e-9);
+    CHECK_NEAR(snap_step(120.00001, 10, -1), 110, 1e-9);
+    CHECK_NEAR(snap_step(-3.5, 5, -1), -5, 1e-9);
+    CHECK_NEAR(snap_step(-3.5, 5, 1), 0, 1e-9);
+    CHECK_NEAR(snap_ratio(1000.0001f, -1), 700, 1e-6);
+    CHECK_NEAR(snap_ratio(999.9999f, 1), 1500, 1e-6);
+}
+
 int main() {
+    test_snap();
     test_audio_thread_does_not_allocate();
     test_pattern_steps();
     test_parse_pattern();

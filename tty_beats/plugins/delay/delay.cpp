@@ -9,7 +9,7 @@ static const tb_param_info params[] = {
     {"time", "Time", "ms", 1, 4000, 375, TB_PARAM_SYNC},
     {"feedback", "Feedback", "%", 0, 95, 35},
     {"mix", "Mix", "%", 0, 100, 25},
-    {"pingpong", "Ping-pong", "0=off 1=on", 0, 1, 0},
+    {"pingpong", "Ping-pong", "0=off 1=on", 0, 1, 0, TB_PARAM_INT},
     {"damp", "Damping", "Hz", 500, 20000, 6000},
 };
 

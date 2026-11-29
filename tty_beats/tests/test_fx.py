@@ -5,7 +5,7 @@ import re
 from tbtest import TbTest, SR, step_frames, write_wav
 
 STEP = int(step_frames())
-EFFECTS = ["bitcrush", "comp", "delay", "drive", "eq", "filter", "gain"]
+EFFECTS = ["bitcrush", "comp", "delay", "drive", "eq", "filter", "gain", "zerficker"]
 
 
 class Plugins(TbTest):
@@ -42,6 +42,131 @@ class Plugins(TbTest):
                 w = self.render(1)[0]
                 self.assertLess(w.peak(), 50, f"{name} at its {edge}")
             self.ok(f"track tt fx rm {name}")
+
+
+class Zerficker(TbTest):
+    """Der Maechtige Zerficker: rows with a route (0 off, the default; 1 on; 2 select), a mix and a multifilter,
+    and a main selector that picks one of the rows on select."""
+    def setUp(self):
+        super().setUp()
+        self.tone("t.wav", 220, 20000, 0.5)
+        self.ok("track add tt t.wav X" + "." * 15)
+
+    def level(self):
+        w = self.render(1)[0]
+        return w.level(200, 15000)
+
+    def test_every_row_is_off_at_first(self):
+        clean = self.level()
+        self.ok("track tt fx add zerficker")
+        self.assertAlmostEqual(self.level(), clean, delta=clean * 0.01)
+
+    def test_there_are_at_least_ten_groups_each_with_route_mix_and_filter(self):
+        info = self.ok("plugin info zerficker")
+        groups = set(re.findall(r"^  (\w+)_route  ", info, re.M))
+        self.assertGreaterEqual(len(groups), 10)
+        for g in groups:
+            self.assertRegex(info, rf"(?m)^  {g}_mix  ")
+            self.assertRegex(info, rf"(?m)^  {g}_filter  ")
+            self.assertRegex(info, rf"(?m)^  {g}_gain  ")
+        self.assertRegex(info, r"(?m)^  main_select  ")
+
+    def test_switching_a_stage_on_changes_the_sound_and_mix_zero_does_not(self):
+        self.ok("track tt fx add zerficker")
+        clean = self.level()
+        self.ok("track tt fx 1 clip_thresh=-30 clip_route=1")
+        self.assertGreater(self.level(), clean * 1.5)  # a hard clip at -30 dB, made up: a loud square
+        self.ok("track tt fx 1 clip_mix=0")
+        self.assertAlmostEqual(self.level(), clean, delta=clean * 0.01)
+        self.ok("track tt fx 1 clip_mix=100 clip_route=0")
+        self.assertAlmostEqual(self.level(), clean, delta=clean * 0.01)
+
+    def test_main_mix_blends_the_whole_chain_with_the_input(self):
+        self.ok("track tt fx add zerficker")
+        clean = self.level()
+        self.ok("track tt fx 1 clip_thresh=-30 clip_route=1")
+        wet = self.level()
+        self.assertGreater(wet, clean * 1.5)
+        self.ok("track tt fx 1 main_mix=0")
+        self.assertAlmostEqual(self.level(), clean, delta=clean * 0.01)
+        self.ok("track tt fx 1 main_mix=50")
+        self.assertAlmostEqual(self.level(), (clean + wet) / 2, delta=clean * 0.05)
+
+    def test_the_selector_picks_one_of_the_rows_on_select(self):
+        self.ok("track tt fx add zerficker")
+        clean = self.level()
+        self.ok("track tt fx 1 clip_thresh=-30 clip_route=2 crush_route=2 crush_bits=1")
+        self.assertAlmostEqual(self.level(), clean, delta=clean * 0.01)  # 0: none of the select rows
+        self.ok("track tt fx 1 main_select=1")  # the first select row: the clip, a loud square
+        first = self.level()
+        self.assertGreater(first, clean * 1.5)
+        self.ok("track tt fx 1 main_select=2")  # the second one: the 1-bit crush
+        self.assertNotAlmostEqual(self.level(), first, delta=first * 0.01)
+        self.ok("track tt fx 1 main_select=3")  # wraps around: the clip again
+        self.assertAlmostEqual(self.level(), first, delta=first * 0.01)
+
+    def test_a_row_can_be_turned_down_and_up(self):
+        self.ok("track tt fx add zerficker clip_thresh=-30 clip_route=1")
+        loud = self.level()
+        self.ok("track tt fx 1 clip_gain=-20")
+        self.assertLess(self.level(), loud * 0.2)
+        self.assertGreater(self.level(), 0)
+        self.ok("track tt fx 1 clip_gain=6")  # and louder: the wet signal is made up by 6 dB
+        self.assertGreater(self.level(), loud * 0.99)
+        self.assertIn("clamped, range -60..12", self.ok("track tt fx 1 clip_gain=20"))
+
+    def test_the_chop_shape_blends_sine_saw_and_pulse_and_the_phase_shifts_it(self):
+        self.ok("track tt fx add zerficker chop_route=1 chop_rate=125ms chop_depth=100")
+        clean = self.level()
+        self.ok("track tt fx 1 chop_route=0")
+        clean = self.render(1)[0].level(1200, 1800)
+        self.ok("track tt fx 1 chop_route=1")
+        levels = []
+        for shape in (0, 50, 100):  # a quarter into the cycle the gate is at 0.5, 0.75 and 1
+            self.ok(f"track tt fx 1 chop_shape={shape}")
+            levels.append(self.render(1)[0].level(1200, 1800))
+        self.assertLess(levels[0], levels[1] * 0.85)
+        self.assertLess(levels[1], levels[2] * 0.9)
+        self.assertAlmostEqual(levels[2], clean, delta=clean * 0.1)
+        self.ok("track tt fx 1 chop_phase=50")  # the pulse starts closed
+        self.assertLess(self.render(1)[0].level(1500, 2500), clean * 0.1)
+
+    def test_the_chop_sits_in_the_song(self):
+        # 300 ms does not divide the bar: a free gate would start the second render somewhere else
+        self.ok("track tt fx add zerficker chop_route=1 chop_rate=300ms chop_depth=100 chop_shape=0")
+        first = self.render(1)[0]
+        second = self.render(1)[0]
+        self.assertLess(max(abs(a - b) for a, b in zip(first.L[:30000], second.L[:30000])), 0.01)
+        self.assertGreater(first.level(0, 500), first.level(3000, 3500) * 1.3)  # (the gate is open at the start of the song)
+
+    def test_the_chop_rate_takes_note_values_and_bars(self):
+        self.ok("track tt fx add zerficker")
+        self.assertIn("4000", self.ok("track tt fx 1 chop_rate=2/1"))  # two bars at 120 bpm, in ms
+        self.assertIn("250", self.ok("track tt fx 1 chop_rate=1/8"))
+
+    def test_every_multifilter_value_is_another_filter(self):
+        self.ok("track tt fx add zerficker clip_route=1 clip_thresh=0")  # (a clip that does nothing, the filter is the point)
+        clean = self.level()
+        levels = set()
+        for n in range(1, 25):
+            self.ok(f"track tt fx 1 clip_filter={n}")
+            levels.add(round(self.level(), 3))
+        self.assertGreater(len(levels), 18)  # (24 values, nearly all of them sound different)
+        self.assertTrue(any(abs(l - clean) > clean * 0.2 for l in levels))
+        self.ok("track tt fx 1 clip_filter=0")
+        self.assertAlmostEqual(self.level(), clean, delta=clean * 0.01)
+
+    def test_the_output_never_goes_over_full_scale(self):
+        self.ok("track tt fx add zerficker drive_route=1 drive_amount=48 main_gain=12 fold_route=1 grit_route=1 grit_filter=7")
+        self.assertLessEqual(self.render(1)[0].peak(), 1.0)
+
+    def test_the_repeater_loops_what_came_before_it_was_switched_on(self):
+        self.click("c.wav", 400, 0.8)
+        self.ok("track add cc c.wav xx..............")
+        self.ok("track cc fx add zerficker repeat_size=250ms repeat_decay=100")
+        self.ok("track cc step 2 fx 1 repeat_route 1")  # on from the second hit, the loop holds the first click
+        w = self.render(1)[0]
+        self.assertGreaterEqual(len(w.onsets()), 6)  # (two hits without it)
 
 
 class FxManagement(TbTest):
@@ -382,6 +507,13 @@ class EffectSound(TbTest):
         crushed = self.render()[0]
         self.assertNotEqual(plain.L[6000:6500], crushed.L[6000:6500])
 
+    def test_counted_params_take_whole_numbers_only(self):
+        self.assertRegex(self.ok("plugin info bitcrush"), r"bits  \(Bits: 1\.\.24 bits, default 8, whole numbers\)")
+        self.assertIn("bits = 4 bits", self.ok("track a fx add bitcrush bits=3.7"))
+        self.assertIn("bits = 5 bits", self.ok("track a fx 1 bits 4.5"))
+        self.ok("track add s synth poly")
+        self.assertIn("voices = 2 voices", self.ok("track s fx 1 voices 2.4"))
+
     def test_delay_makes_an_echo_at_the_note_value(self):
         self.click("tick.wav", 400, 0.5)
         self.ok("track a sample tick.wav")
@@ -484,6 +616,50 @@ class SynthTracks(TbTest):
         self.pure()
         self.ok("track lead pitch 12")
         self.assertAlmostEqual(self.freq(), 880, delta=880 * 0.02)
+
+    def test_track_pitch_is_continuous_not_rounded_to_notes(self):
+        self.ok("track add lead synth poly x:a4" + "." * 15)
+        self.pure()
+        self.ok("track lead pitch 0.5")
+        self.assertAlmostEqual(self.freq(), 440 * 2 ** (0.5 / 12), delta=440 * 0.008)  # 452.9, not 440 or 466
+
+    def test_an_lfo_on_the_pitch_bends_a_sounding_note(self):
+        self.ok("track add lead synth poly x:a4(16)" + "." * 15)
+        self.pure()
+        self.ok("lfo add vib square 1 ; lfo vib to lead pitch 12")
+        w = self.render(bars=1)[0]
+        hi, lo = w.freq(10000, 40000), w.freq(STEP * 12, STEP * 15)
+        self.assertNotAlmostEqual(hi, lo, delta=100)
+
+    def stack(self, extra):
+        if self.status()["tracks"]:
+            self.ok("track rm lead")
+        self.ok("track add lead synth poly x:a4(16)" + "." * 15)
+        self.pure(extra)
+        return self.render(bars=1)[0]
+
+    def test_voices_stack_in_phase_and_are_normalised(self):
+        one = self.stack("voices=1").peak()
+        self.assertAlmostEqual(self.stack("voices=4 detune=0").peak() / one, 2, delta=0.1)  # 4 / sqrt(4)
+        self.assertAlmostEqual(self.stack("voices=16 detune=0").peak() / one, 4, delta=0.2)
+
+    def test_detune_fans_the_stack_out_so_it_beats(self):
+        w = self.stack("voices=2 detune=50")  # +-50 cents: 25 Hz beat, the voices cancel after 20 ms
+        means = [w.mean(i * 480, (i + 1) * 480) for i in range(40, 200)]
+        self.assertLess(min(means), max(means) * 0.3)
+        w = self.stack("voices=2 detune=0")
+        means = [w.mean(i * 480, (i + 1) * 480) for i in range(40, 200)]
+        self.assertGreater(min(means), max(means) * 0.9)
+
+    def test_chaos_detunes_the_voices_against_each_other(self):
+        w = self.stack("voices=3 detune=0 chaos=100")
+        means = [w.mean(i * 480, (i + 1) * 480) for i in range(40, 400)]
+        self.assertLess(min(means), max(means) * 0.5)
+
+    def test_phase_starts_the_voices_at_different_phases(self):
+        aligned = self.stack("voices=8 detune=0 phase=0").peak()
+        spread = self.stack("voices=8 detune=0 phase=100").peak()
+        self.assertLess(spread, aligned * 0.8)
 
     def test_a_note_sounds_until_the_next_one(self):
         self.ok("track add lead synth poly x:a4" + "." * 7 + "x:a3" + "." * 7)
@@ -645,7 +821,7 @@ class ParamsAndSlots(TbTest):
         for ref in ("fx 4", "4", "drive", "fx drive"):
             text = self.err(f"lfo wobble to bass {ref}")
             self.assertIn("incomplete target", text, ref)
-            self.assertIn("now 6 · 0..36 dB, default 6", text, ref)
+            self.assertIn("now 6dB · 0..36 dB, default 6", text, ref)
             self.assertIn("tone", text, ref)
 
     def test_all_slots_are_listed_by_name_and_number(self):

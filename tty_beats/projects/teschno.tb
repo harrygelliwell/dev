@@ -1,36 +1,40 @@
 # tty_beats project
 tempo 124
-loop 8
-master gain -1
+loop 4
+master gain -6
 master fx add comp threshold=-10 ratio=2 attack=20 release=150 knee=6 makeup=1 mix=100
+master fx add zerficker main_select=0 main_gain=0 main_mix=100 drive_amount=14 drive_tone=18750 drive_route=2 drive_mix=100 drive_filter=4 drive_gain=-11.52 fold_amount=4 fold_route=2 fold_mix=100 fold_filter=0 fold_gain=-15.84 grit_fuzz=60 grit_dirt=30 grit_route=2 grit_mix=100 grit_filter=0 grit_gain=-18.72 clip_thresh=-12 clip_route=2 clip_mix=100 clip_filter=14 clip_gain=-14.4 crush_bits=3 crush_rate=6 crush_route=2 crush_mix=100 crush_filter=0 crush_gain=-7.2 ring_freq=330 ring_route=2 ring_mix=100 ring_filter=0 ring_gain=0 comb_freq=440 comb_fb=86.4 comb_route=2 comb_mix=100 comb_filter=0 comb_gain=12 tape_wobble=93 tape_rate=3.04 tape_sat=88 tape_route=2 tape_mix=100 tape_filter=0 tape_gain=-11.52 radio_low=400 radio_high=3200 radio_route=2 radio_mix=100 radio_filter=0 radio_gain=0 chop_rate=10 chop_depth=100 chop_shape=100 chop_phase=4 chop_route=2 chop_mix=100 chop_filter=0 chop_gain=0 dropout_chance=35 dropout_length=40 dropout_route=0 dropout_mix=100 dropout_filter=0 dropout_gain=0 repeat_size=125 repeat_decay=90 repeat_route=2 repeat_mix=100 repeat_filter=0 repeat_gain=0 vinyl_crackle=72 vinyl_hiss=20 vinyl_route=0 vinyl_mix=100 vinyl_filter=0 vinyl_gain=0
 
 track add kick kick.wav
-track kick pattern "X...x...X...x... X...x...X...x.x. X...x...X...x... X...x...X...x.x. X...x...X...x... X...x...X...x.x. X...x...X...x... X...x...X...xxxx"
+track kick pattern "X.o.x...X..ox... X...x...X..ox.x. X...x...X.o.x... X..ox...X...x.x. X...x...X...x... X...x...X...x.x. X...x...X...x... X...x...X...xxxx"
 track kick gain -6
+track kick ghost pitch -3.84
+track kick ghost pan 0
 
 track add clap clap.wav
-track clap pattern ....X.......X...
+track clap pattern "..x.X.......X... ....X.......X... ....X.......X... ....X.......X... ....X.......X... ....X.......X... ....X.......X... ....X.......X..."
 track clap gain -9
 track clap fx add delay time=242 feedback=25 mix=15 pingpong=1 damp=5000
 
 track add hat hat.wav
-track hat pattern "x.o.x.x[3].x.oxx.x[4]. x.x.x[2].x.x.x[3]xx[6].x[8]{75%}x[4] x.o.x.x[3].x.oxx.x[4]. x.x.x[2].x.x.x[3]xx[6].x[8]{75%}x[4]"
+track hat pattern "x.o.x.x[3].x[4].oxx.x[4]. x.x.x[2].x.x.x[3]xx[6].x[8]{75%}x[4] x.o.x.x[3].x.oxx.x[4]. x.x.x[2].x.x.x[3]xx[6].x[8]{75%}x[4] x.o.x.x[3].x.oxx.x[4]. x.x.x[2].x.x.x[3]xx[6].x[8]{75%}x[4] x.o.x.x[3].x.oxx.x[4]. x.x.x[2].x.x.x[3]xx[6].x[8]{75%}x[4]"
 track hat pan 0.25
 track hat choke 1
 track hat step 31 pitch 3
 track hat step 32 pitch -2
 
 track add openhat openhat.wav
-track openhat pattern ......X......o..
+track openhat pattern ".xx...X......o.. ......X......o.. ......X......o.. ......X......o.. ......X......o.. ......X......o.. ......X......o.. ......X......o.."
 track openhat gain -18
 track openhat pan -0.2
 track openhat choke 1
+track openhat fx add zerficker main_select=0 main_gain=0 main_mix=100 drive_amount=14 drive_tone=18750 drive_route=2 drive_mix=100 drive_filter=4 drive_gain=-11.52 fold_amount=4 fold_route=2 fold_mix=100 fold_filter=0 fold_gain=-15.84 grit_fuzz=60 grit_dirt=30 grit_route=2 grit_mix=100 grit_filter=0 grit_gain=-18.72 clip_thresh=-12 clip_route=2 clip_mix=100 clip_filter=14 clip_gain=-14.4 crush_bits=3 crush_rate=6 crush_route=2 crush_mix=100 crush_filter=0 crush_gain=-7.2 ring_freq=330 ring_route=2 ring_mix=100 ring_filter=0 ring_gain=0 comb_freq=440 comb_fb=86.4 comb_route=2 comb_mix=100 comb_filter=0 comb_gain=12 tape_wobble=93 tape_rate=3.04 tape_sat=88 tape_route=2 tape_mix=100 tape_filter=0 tape_gain=-11.52 radio_low=400 radio_high=3200 radio_route=2 radio_mix=100 radio_filter=0 radio_gain=0 chop_rate=10 chop_depth=100 chop_shape=100 chop_phase=4 chop_route=2 chop_mix=100 chop_filter=0 chop_gain=0 dropout_chance=35 dropout_length=40 dropout_route=0 dropout_mix=100 dropout_filter=0 dropout_gain=0 repeat_size=125 repeat_decay=90 repeat_route=2 repeat_mix=100 repeat_filter=0 repeat_gain=0 vinyl_crackle=72 vinyl_hiss=20 vinyl_route=0 vinyl_mix=100 vinyl_filter=0 vinyl_gain=0
 
 track add bass bass_c2.wav
-track bass pattern "..X...x...X.o.x. ..X...x...X.o.x. ..X...x...X.o.x. ..X...x...X.o.x."
+track bass pattern "..X...x...X.o.x. ..X...x...X.o.x. ..X...x...X.o.x. ..X...x...X.o.x. ..X...x...X.o.x. ..X...x...X.o.x. ..X...x...X.o.x. ..X...x...X.o.x."
 track bass gain -8
 track bass pitch -8
-track bass fx add drive drive=9 tone=4000 output=0 mix=100
+track bass fx add drive drive=22.32 tone=4400 output=-1.68 mix=30
 track bass fx add filter mode=0 cutoff=1200 reso=50 mix=100
 track bass step 57 pitch -5
 track bass step 58 pitch -5
@@ -43,18 +47,69 @@ track bass step 64 pitch -5
 
 track add free lead synth poly
 track lead pattern x:e3,g4(1).....
-track lead fx 1 pitch=0 wave1=0 wave2=0 osc2=0 detune=8 mix=50 cutoff=1200 reso=80 env=50 attack=5 decay=100 sustain=60 release=250 gain=-6
-track lead fx add bitcrush bits=8 downsample=5 mix=100
+track lead gain -3
+track lead fx 1 pitch=0 wave1=0 wave2=3 osc2=0 mix=100 voices=8 detune=41 chaos=30 phase=22 cutoff=150 reso=80 env=100 attack=5 decay=100 sustain=60 release=250 gain=-6
+track lead fx add bitcrush bits=8 downsample=5 mix=50
+track lead fx add zerficker main_select=0 main_gain=0 main_mix=50 drive_amount=14 drive_tone=18750 drive_route=2 drive_mix=100 drive_filter=4 drive_gain=-11.52 fold_amount=4 fold_route=2 fold_mix=100 fold_filter=0 fold_gain=-15.84 grit_fuzz=60 grit_dirt=30 grit_route=2 grit_mix=100 grit_filter=0 grit_gain=-18.72 clip_thresh=-12 clip_route=2 clip_mix=100 clip_filter=14 clip_gain=-14.4 crush_bits=3 crush_rate=6 crush_route=2 crush_mix=100 crush_filter=0 crush_gain=-7.2 ring_freq=330 ring_route=2 ring_mix=100 ring_filter=0 ring_gain=0 comb_freq=440 comb_fb=86.4 comb_route=2 comb_mix=100 comb_filter=0 comb_gain=12 tape_wobble=93 tape_rate=3.04 tape_sat=88 tape_route=2 tape_mix=100 tape_filter=0 tape_gain=-11.52 radio_low=400 radio_high=3200 radio_route=2 radio_mix=100 radio_filter=0 radio_gain=0 chop_rate=10 chop_depth=100 chop_shape=100 chop_phase=4 chop_route=2 chop_mix=100 chop_filter=0 chop_gain=0 dropout_chance=35 dropout_length=40 dropout_route=0 dropout_mix=100 dropout_filter=0 dropout_gain=0 repeat_size=125 repeat_decay=90 repeat_route=2 repeat_mix=100 repeat_filter=0 repeat_gain=0 vinyl_crackle=72 vinyl_hiss=20 vinyl_route=0 vinyl_mix=100 vinyl_filter=0 vinyl_gain=0
+track lead fx 3 bypass on
 
 pattern add p2
 loop 1
-track kick pattern 8xxxxxxxxxxxx...
+track kick pattern 8xxxxxxxxxxxxxxx
+track clap pattern ........1234568x
+
+pattern add p3
+loop 1
 switch p1
-song set p1 1 8
-loop 1 8
+song set p1 1 16
+loop 1 16
 
 lfo add wobble sine 1t
 
 lfo add dobble sine 3
+
+lfo add vibrato sine 1/8
+lfo vibrato trigger lead
+
+lfo add sc_kick_lead sawdown 1/8
+lfo sc_kick_lead trigger kick
+lfo sc_kick_lead oneshot on
+lfo sc_kick_lead polarity uni
+
+lfo add sc_kick_bass sawdown 1/8
+lfo sc_kick_bass trigger kick
+lfo sc_kick_bass oneshot on
+lfo sc_kick_bass polarity uni
 lfo wobble to bass filter cutoff 1000
 lfo dobble to wobble depth 0.1
+lfo vibrato to lead pitch 0.2
+lfo sc_kick_lead to lead gain -5.82
+lfo sc_kick_bass to bass gain -4.82
+
+auto lead bitcrush downsample add
+auto lead bitcrush downsample set 1 1
+auto lead bitcrush downsample set 7 27.97
+auto lead bitcrush downsample set 9 32
+auto lead bitcrush downsample set 15 5.34
+
+auto lead solo add
+auto lead solo shape step
+auto lead solo set 1 0
+auto lead solo set 16 1
+
+auto lead zerficker main_select add
+auto lead zerficker main_select shape step
+auto lead zerficker main_select set 1 0
+auto lead zerficker main_select set 2 2.34
+auto lead zerficker main_select set 3 1.3
+auto lead zerficker main_select set 4 6.76
+auto lead zerficker main_select set 5 7.54
+auto lead zerficker main_select set 6 0.78
+auto lead zerficker main_select set 7 1.56
+auto lead zerficker main_select set 8 2.6
+auto lead zerficker main_select set 9 0
+auto lead zerficker main_select set 11 2.6
+auto lead zerficker main_select set 12 5.2
+auto lead zerficker main_select set 13 7.28
+auto lead zerficker main_select set 14 4.42
+auto lead zerficker main_select set 15 9.62

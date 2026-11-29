@@ -141,8 +141,9 @@ class Tbd:
         shutil.copy2(os.path.join(ROOT, "build/tb"), os.path.join(self.root, "build/tb"))
         shutil.copy2(os.path.join(ROOT, "macros.tb"), self.root)
         shutil.copytree(os.path.join(ROOT, "build/plugins"), os.path.join(self.root, "build/plugins"))  # compiled cache
-        for name in os.listdir(os.path.join(ROOT, "plugins")):  # symlinks keep the mtime, so the cache is hit
-            os.symlink(os.path.join(ROOT, "plugins", name), os.path.join(self.root, "plugins", name))
+        for name in os.listdir(os.path.join(ROOT, "plugins")):  # own folders (presets are written there), source symlinks keep the mtime, so the cache is hit
+            os.makedirs(os.path.join(self.root, "plugins", name))
+            os.symlink(os.path.join(ROOT, "plugins", name, name + ".cpp"), os.path.join(self.root, "plugins", name, name + ".cpp"))
         os.symlink(os.path.join(ROOT, "include"), os.path.join(self.root, "include"))
         os.symlink(os.path.join(ROOT, "samples"), os.path.join(self.root, "samples"))
         self.proc = None

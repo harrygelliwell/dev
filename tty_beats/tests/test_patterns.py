@@ -90,8 +90,8 @@ class PatternSound(TbTest):
         self.assertOnsets(w, [0])
 
     def test_velocities(self):
-        # . rest, x hit, X accent, o ghost, 1-9
-        w = self.hits("xXo1.5.9........")
+        # . rest, x hit, X accent, o ghost, _ silent, 1-9
+        w = self.hits("xXo1.5.9_.......")
         on = w.onsets()
         self.assertEqual(len(on), 6)
         levels = [w.mean(i + 100, i + 300) for i in on]
@@ -205,6 +205,100 @@ class PatternSound(TbTest):
         self.ok("track add k click.wav ..x~10............")
         self.ok("track k nudge 0 0 20")
         self.assertOnsets(self.render()[0], [2.3], tol=4)
+
+    def level(self, w, step):
+        return w.mean(step * STEP + 100, step * STEP + 300)
+
+    def test_the_ghost_lock_starts_at_velocity_40_percent(self):
+        self.ok("track add k click.wav xo..............")
+        self.assertEqual(self.track("k")["ghost"], {"vel": -35, "locks": []})
+        self.assertEqual(self.ok("track k ghost"), "k ghost  vel -35\n")
+
+    def test_ghost_vel_is_relative_to_a_hit(self):
+        self.ok("track add k click.wav xo..............")
+        self.assertEqual(self.ok("track k ghost vel -10"), "k ghost vel -10\n")
+        w = self.render()[0]
+        self.assertAlmostEqual(self.level(w, 1), 0.5 * 0.65, places=3)
+        self.ok("track k ghost vel 50")  # clamped to the full velocity
+        self.assertAlmostEqual(self.level(self.render()[0], 1), 0.5, places=3)
+
+    def test_a_ghost_offsets_params_and_the_next_hit_is_back_to_normal(self):
+        self.ok("track add k click.wav xox.............")
+        self.ok("track k ghost gain -6 ; track k ghost vel 0")
+        w = self.render()[0]
+        self.assertAlmostEqual(self.level(w, 1), self.level(w, 0) * 10 ** (-6 / 20), delta=0.005)
+        self.assertAlmostEqual(self.level(w, 2), self.level(w, 0), delta=0.001)
+
+    def test_the_ghost_offset_comes_on_top_of_a_step_lock(self):
+        self.ok("track add k click.wav xo..............")
+        self.ok("track k ghost gain -6 ; track k ghost vel 0 ; track k step 2 gain -12")
+        w = self.render()[0]
+        self.assertAlmostEqual(self.level(w, 1) / self.level(w, 0), 10 ** (-18 / 20), delta=0.005)
+
+    def test_a_ghost_lock_on_an_effect_param(self):
+        self.ok("track add k click.wav xo.x............ ; track k fx add gain ; track k ghost gain -6")
+        self.assertEqual(self.track("k")["ghost"]["locks"], [{"param": "gain", "offset": -6}])
+
+    def test_ghost_commands(self):
+        self.ok("track add k click.wav xo..............")
+        self.assertEqual(self.ok("track k ghost pan 0.5"), "k ghost pan 0.5\n")
+        self.assertEqual(self.ok("track k ghost pan 0.25"), "k ghost pan 0.25\n")  # again = change
+        self.assertEqual(self.track("k")["ghost"]["locks"], [{"param": "pan", "offset": 0.25}])
+        self.assertIn("pan 0.25", self.ok("status"))
+        self.assertEqual(self.ok("track k ghost pan off"), "k ghost pan removed\n")
+        self.assertIn("no ghost lock", self.err("track k ghost pan off"))
+        self.ok("track k ghost pan 0.1 ; track k ghost vel -5 ; track k ghost clear")
+        self.assertEqual(self.track("k")["ghost"], {"vel": -35, "locks": []})
+
+    def test_ghost_errors(self):
+        self.ok("track add k click.wav xo.............. ; track add b click.wav")
+        self.assertIn("missing offset", self.err("track k ghost pan"))
+        self.assertIn("missing offset for vel", self.err("track k ghost vel"))
+        self.assertIn("next after", self.err("track k ghost nope 1"))
+
+    def test_ghost_locks_follow_the_track_and_undo(self):
+        self.ok("track add k click.wav xo.............. ; track k ghost gain -6")
+        self.ok("track k rename kick")
+        self.assertEqual(self.track("kick")["ghost"]["locks"][0]["param"], "gain")
+        self.ok("undo")
+        self.assertEqual(self.track("k")["ghost"]["locks"][0]["param"], "gain")
+        self.ok("track k ghost clear")
+        self.ok("undo")
+        self.assertEqual(len(self.track("k")["ghost"]["locks"]), 1)
+
+    def test_ghost_locks_are_saved(self):
+        self.ok("track add k click.wav xo.............. ; track k fx add gain ; track k ghost gain -6 ; track k ghost vel -20")
+        before = self.track("k")["ghost"]
+        self.ok("save g.tb ; track k ghost clear ; load g.tb")
+        self.assertEqual(self.track("k")["ghost"], before)
+
+    def test_a_silent_step_makes_no_sound_but_cuts_the_choke_group(self):
+        write_wav(os.path.join(self.work, "long.wav"), [0.4] * 40000)
+        self.ok("track add open long.wav x.._............ ; track open choke 1")
+        w = self.render()[0]
+        self.assertGreater(w.mean(2 * STEP, 2 * STEP + 1000), 0.25)  # still sounding before the silent step
+        self.assertEqual(w.mean(3 * STEP + 1000, 3 * STEP + 4000), 0)  # cut by it (2 ms fade)
+        self.assertEqual(len(w.onsets()), 1)
+
+    def test_a_silent_step_without_a_choke_leaves_the_sample_ringing(self):
+        write_wav(os.path.join(self.work, "long.wav"), [0.4] * 40000)
+        self.ok("track add open long.wav x.._............")
+        self.assertGreater(self.render()[0].mean(4 * STEP, 4 * STEP + 1000), 0.25)
+
+    def test_a_silent_step_applies_its_locks(self):
+        write_wav(os.path.join(self.work, "long.wav"), [0.4] * 40000)
+        self.ok("track add open long.wav x..._........... ; track open step 5 gain -20")
+        w = self.render()[0]
+        self.assertAlmostEqual(w.mean(3 * STEP, 3 * STEP + 1000), 0.4 * VEL_X, places=3)
+        self.assertAlmostEqual(w.mean(5 * STEP, 5 * STEP + 1000), 0.4 * VEL_X * 0.1, places=3)  # the ringing sample, 20 dB down
+        self.assertEqual(len(w.onsets()), 1)
+
+    def test_a_silent_step_ends_the_notes_of_a_synth_track(self):
+        self.ok("track add s synth poly x:c4(8)................")
+        held = self.render()[0].level(5 * STEP, 7 * STEP)
+        self.assertGreater(held, 0.01)
+        self.ok("track s pattern x:c4(8)_...............")
+        self.assertLess(self.render()[0].level(5 * STEP, 7 * STEP), 0.3 * held)  # only the release tail is left
 
     def test_choke_cuts_the_group(self):
         write_wav(os.path.join(self.work, "long.wav"), [0.4] * 40000)

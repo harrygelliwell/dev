@@ -1,13 +1,17 @@
 #include "tui.h"
 #include "util.h"
 
+#include <numeric>
 #include <algorithm>
 #include <cmath>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <cstring>
 #include <utility>
 
 namespace {
+
+constexpr int AUTO_H = 3;  // rows of an automation in the song view
 
 int u8len(const std::string& s) {
     int n = 0;
@@ -21,6 +25,20 @@ std::string u8cut(const std::string& s, int max) {
     for (; i < s.size(); i++)
         if (((unsigned char)s[i] & 0xC0) != 0x80 && n++ == max) break;
     return s.substr(0, i);
+}
+
+// A name that is too long: its start and its end around a "…" ("sc_k…ead").
+std::string shorten(const std::string& s, int max) {
+    if (u8len(s) <= max) return s;
+    int tail = (max - 1) / 2, head = max - 1 - tail;
+    size_t i = s.size();
+    for (int n = 0; i > 0 && n < tail;) n += (s[--i] & 0xC0) != 0x80;
+    return u8cut(s, head) + "…" + s.substr(i);
+}
+
+// A grid cell's name: the param id without the group in front ("drive_amount" in "drive": "amount").
+std::string cell_name(const std::string& id, const std::string& group) {
+    return id.starts_with(group + "_") ? id.substr(group.size() + 1) : id;
 }
 
 std::string lower(std::string s) {
@@ -63,50 +81,80 @@ const char* glyph(float v) {
     return v <= 0 ? "·" : v >= 0.9f ? "█" : v >= 0.6f ? "▆" : v >= 0.35f ? "▄" : "▂";
 }
 
-constexpr int GRID = 34;  // first grid column
+constexpr int GRID = 34;  // first grid column (at least; a wide window widens the name column)
+constexpr int NAME_W = 9, MIN_W = 100;  // the name column up to the gain; from this window width on it may grow
 
-// steps with parameter locks are underlined
-std::string styled(const TrackSteps& t, long step, const std::string& sgr) {
-    bool locked = std::any_of(t.locks.begin(), t.locks.end(), [&](auto& l) { return l.step == step; });
-    return locked ? "4;" + sgr : sgr;
+bool has_lock(const TrackSteps& t, long step) {
+    return std::any_of(t.locks.begin(), t.locks.end(), [&](auto& l) { return l.step == step; });
 }
 
-// A step's cell: the velocity as height. Repeats are braille dots from the bottom up, the faster the denser:
-// 2 left column, 3 zigzag, 4-5 ladder, 6+ solid.
+// A step's cell: the velocity as height. A repeated step is a coloured cell with a dark symbol that gets busier
+// with the repeat count: first rasters that get finer and denser, then diamonds. One symbol per level of the repeat menu
+// (2 3 4 6 8 12 16 32 64); a count in between has the symbol of the level below.
 std::string step_glyph(const Step& s) {
-    if (s.repeats < 2 || s.vel <= 0) return glyph(s.vel);
-    static const int left[4] = {0x01, 0x02, 0x04, 0x40}, right[4] = {0x08, 0x10, 0x20, 0x80};  // dots by row, top to bottom
-    int h = s.vel >= 0.9f ? 4 : s.vel >= 0.6f ? 3 : s.vel >= 0.35f ? 2 : 1, bits = 0;
-    for (int r = 4 - h; r < 4; r++) {
-        bool odd = (3 - r) % 2;  // counted from the bottom
-        int n = s.repeats;
-        bits |= n == 2 ? left[r] : n == 3 ? (odd ? right[r] : left[r]) : n < 6 ? left[r] | (odd ? 0 : right[r]) : left[r] | right[r];
-    }
-    int cp = 0x2800 + bits;
-    return {(char)(0xE0 | cp >> 12), (char)(0x80 | (cp >> 6 & 0x3F)), (char)(0x80 | (cp & 0x3F))};
+    if (s.silent) return "_";
+    if (s.repeats < 2 || s.vel <= 0) return s.ghost ? "o" : glyph(s.vel);
+    static const char* ladder[] = {"▚", "⣒", "⢕", "░", "▒", "◇", "◈", "◆", "❖"};
+    static const int from[] = {2, 3, 4, 5, 7, 9, 13, 17, 33};
+    int i = (int)(std::upper_bound(std::begin(from), std::end(from), s.repeats) - std::begin(from)) - 1;
+    return ladder[std::max(i, 0)];
 }
 
-// conditional steps magenta; repeated ones from yellow to red, the faster the hotter; others cyan
-const char* hit_color(const Step& s) {
+// The colours mix like paint: a normal step is cyan, a conditional one magenta, one with parameter locks yellow,
+// both together red.
+enum Hue { CYAN, MAGENTA, YELLOW, RED };
+
+Hue hue_of(const Step& s, bool locked) {
     bool cond = s.cond.every > 1 || s.cond.prob < 1 || s.repeat_cond.every > 1 || s.repeat_cond.prob < 1;
-    return cond ? "35" : s.repeats >= 16 ? "1;31" : s.repeats >= 8 ? "31" : s.repeats >= 4 ? "38;5;208" : s.repeats > 1 ? "33" : "36";
+    return cond ? (locked ? RED : MAGENTA) : locked ? YELLOW : CYAN;
 }
 
-// repeated hits get a dark blue background, since braille dots are thin
-std::string hit_style(const Step& s) { return std::string(hit_color(s)) + (s.repeats > 1 ? ";48;5;26" : ""); }
+// A repeated step has the colour as its background (brighter for a higher velocity) and dark dots.
+// The playhead on it: the same cell, lighter.
+std::string hit_style(const Step& s, bool locked, bool lighter = false) {
+    Hue h = hue_of(s, locked);
+    if (s.repeats < 2 || s.vel <= 0) return std::string(h == CYAN ? "36" : h == MAGENTA ? "35" : h == YELLOW ? "33" : "31");
+    static const char* shade[4][4] = {{"30", "37", "44", "51"}, {"90", "127", "164", "201"}, {"94", "136", "178", "220"}, {"88", "124", "160", "196"}};
+    int v = s.ghost ? 0 : s.vel >= 0.9f ? 3 : s.vel >= 0.6f ? 2 : s.vel >= 0.35f ? 1 : 0;
+    if (!lighter) return std::string("30;48;5;") + shade[h][v];
+    int i = atoi(shade[h][v]), rgb[3];  // the 256-colour index as rgb, halfway to white
+    for (int k = 0; k < 3; k++) {
+        int lv = i < 232 ? (i - 16) / (k == 0 ? 36 : k == 1 ? 6 : 1) % 6 : 0;
+        rgb[k] = i < 232 ? (lv ? 55 + 40 * lv : 0) : 8 + 10 * (i - 232);
+        rgb[k] = (rgb[k] + 255) / 2;
+    }
+    return "30;48;2;" + std::to_string(rgb[0]) + ";" + std::to_string(rgb[1]) + ";" + std::to_string(rgb[2]);
+}
 
-// The cursor cell: dark brown on a background that drifts slowly between orange and yellow like a lava lamp.
+double pulse_bpm = 120;  // the tempo, set when drawing
+
+// The cursor cell: a background that pulses between orange and yellow, once per two beats, and the text a little darker
+// than that (a set step is a block drawn in the text colour, so a dark text would make the whole cell dark).
 std::string cursor_sgr() {
     double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    double k = (std::sin(t * 0.9) + std::sin(t * 0.37 + 1.3) + 2) / 4;  // 0..1
-    return "38;2;70;30;0;48;2;255;" + std::to_string(int(120 + 110 * k)) + ";" + std::to_string(int(40 * k));
+    double k = 0.5 + 0.5 * std::sin(2 * M_PI * t * pulse_bpm / 120);  // 0..1
+    int g = int(120 + 110 * k), b = int(40 * k);
+    return "27;38;2;" + std::to_string(int(255 * 0.7)) + ";" + std::to_string(int(g * 0.7)) + ";" + std::to_string(int(b * 0.7)) +
+           ";48;2;255;" + std::to_string(g) + ";" + std::to_string(b);  // 27: not reversed (the playhead step is)
 }
 
 // The cursor cell gets the lava background, a selected one a blue background.
 std::string marked(std::string sgr, int mark) {
-    if (mark == 1) return sgr + ";" + cursor_sgr();
-    if (mark == 2) return sgr + ";48;5;24";
-    return sgr;
+    if (!mark) return sgr;
+    // dim text turns grey on the coloured background and is hard to read
+    std::vector<std::string> toks;
+    for (size_t i = 0, e; i <= sgr.size(); i = e + 1) {
+        e = std::min(sgr.find(';', i), sgr.size());
+        toks.push_back(sgr.substr(i, e - i));
+    }
+    std::string clean;
+    for (size_t i = 0; i < toks.size(); i++) {
+        int keep = toks[i] == "38" || toks[i] == "48" ? 3 : 1;  // 38;5;2 is a colour, not dim
+        for (int k = 0; k < keep && i < toks.size(); k++, i++)
+            if (!toks[i].empty() && !(keep == 1 && toks[i] == "2")) clean += (clean.empty() ? "" : ";") + toks[i];
+        i--;
+    }
+    return clean + (clean.empty() ? "" : ";") + (mark == 1 ? cursor_sgr() : "48;5;24");
 }
 
 // A step's text with its repeat [n] one level up (dir > 0) or down; "" if it stays (a rest, or at the end of the levels).
@@ -135,7 +183,7 @@ std::string bump_repeat(const std::string& t, int dir) {
 
 // A step's text with its microtiming ~n moved by delta (% of a 16th, -50..50); "" if it stays (a rest, or at the limit).
 // 0 drops the ~n; a new one goes before the condition and the repeat.
-std::string bump_nudge(const std::string& t, int delta) {
+std::string bump_nudge(const std::string& t, int dir, bool coarse) {
     if (t.empty() || t[0] == '.') return "";
     size_t a = t.find('~'), b = a;
     int n = 0;
@@ -146,7 +194,7 @@ std::string bump_nudge(const std::string& t, int delta) {
         a = b = std::min(t.find('{'), t.find('['));
         if (a == std::string::npos) a = b = t.size();
     }
-    int to = std::clamp(n + delta, -50, 50);
+    int to = std::clamp(coarse ? (int)snap_step(n, 10, dir) : n + dir, -50, 50);
     if (to == n) return "";
     return t.substr(0, a) + (to ? "~" + std::to_string(to) : "") + t.substr(b);
 }
@@ -185,6 +233,8 @@ void Tui::log(const std::string& text, Kind kind) {
 
 void Tui::mouse(int b, int x, int y, bool release) {
     x--, y--;
+    if (env_.open) return env_mouse(b, x, y, release);
+    if (grid_.open) return grid_mouse(b, x, y, release);
     if (popup_.open) {  // the menu takes the mouse: hover selects, a click chooses, a click elsewhere closes
         auto& p = popup_;
         int n = (int)p.shown.size(), row = y - (p.y0 + 2);
@@ -226,6 +276,14 @@ void Tui::mouse(int b, int x, int y, bool release) {
         } else loop_pf_ = std::min(at, from), loop_pt_ = std::max(at, to);
         return;
     }
+    if (auto_drag_.on) {  // moving the point: the bar in quarters, the value by the row (above or below the rows: the ends)
+        auto& a = geo_.autos[auto_drag_.idx];
+        double bar = 1 + geo_.first_bar + std::clamp(x - geo_.grid, 0, geo_.visible * 4 - 1) / 4.0;
+        double f = y < a.y ? 1.0 : y >= a.y + AUTO_H ? 0.0 : (AUTO_H - (y - a.y) - 0.5) / AUTO_H;
+        if (bar != auto_drag_.bar || f != auto_drag_.f) auto_drag_.moved = true;
+        auto_drag_.bar = bar, auto_drag_.f = f;
+        return;
+    }
     if (vel_ || (b & 32 && drag_ == 0 && !geo_.song && y != press_y_ && press_track_)) {
         if (!vel_) {  // the drag left the row: from now on it is a velocity drag of the pressed step only
             vel_ = true;
@@ -259,7 +317,8 @@ void Tui::mouse(int b, int x, int y, bool release) {
         }
         if (!geo_.song && btn == 0)  // an LFO: the name, the shape and rate, the routes
             for (size_t i = 0; i < geo_.lfos.size(); i++)
-                if (geo_.lfos[i].y == y && x >= 3 && (x < 25 || x >= GRID)) return lfo_menu((int)i, x < 12 ? 0 : x < 25 ? 1 : 2, x, y), drag_ = -1, void();
+                for (int part = 0; part < 3; part++)
+                    if (geo_.lfos[i].y == y && x >= geo_.lfos[i].x0[part] && x < geo_.lfos[i].x1[part]) return lfo_menu((int)i, part, x, y), drag_ = -1, void();
         if (!geo_.song && btn == 0 && y == geo_.free_y && x >= 3 && x < 7) return free_menu(x, y), drag_ = -1, void();
         for (auto& f : geo_.fx)  // an effect or the "+" behind a track: menus
             if (!geo_.song && f.y == y && x >= f.x0 && x < f.x1) {
@@ -269,7 +328,7 @@ void Tui::mouse(int b, int x, int y, bool release) {
             }
         if (!geo_.song && y >= 0 && y < (int)geo_.head.size() && geo_.head[y] != 0 && x >= 3 && x < geo_.grid) {
             int n = geo_.head[y];
-            bool gain = x >= 12 && x < 22;
+            bool gain = x >= geo_.name_end && x < geo_.name_end + 10;
             drag_ = -1;
             if (n < 0) {  // the master
                 if (gain && btn == 0) grab(ValDrag::MASTER_GAIN, 0, geo_.master_db), drag_ = 0;
@@ -278,7 +337,7 @@ void Tui::mouse(int b, int x, int y, bool release) {
             auto& t = geo_.info[n - 1];
             if (gain && btn == 0) grab(ValDrag::TRACK_GAIN, n, t.gain_db), drag_ = 0;  // a click mutes, a drag sets the gain
             else if (gain && btn == 2) done_.push_back("track " + std::to_string(n) + (t.solo ? " unsolo" : " solo"));
-            else if (x < 12 && btn == 0) name_menu(n, x, y);
+            else if (x < geo_.name_end && btn == 0) name_menu(n, x, y);
             return;
         }
         if (!geo_.song && y == 1) {  // the pattern field: a menu; the squares: switch
@@ -287,6 +346,31 @@ void Tui::mouse(int b, int x, int y, bool release) {
             else if (sq >= 0 && top < geo_.patterns)  // a cell holds two patterns: the upper, or the lower if that is current
                 done_.push_back("switch " + std::to_string(top == geo_.cur && top + 1 < geo_.patterns ? top + 2 : top + 1));
             drag_ = -1;
+        }
+        if (geo_.song && btn == 0 && y == geo_.add_y) return auto_add_menu(x, y), drag_ = -1, void();
+        for (size_t i = 0; geo_.song && i < geo_.autos.size(); i++) {  // an automation: the label is a menu, the cells hold the points
+            auto& a = geo_.autos[i];
+            if (a.y < 0 || y < a.y || y >= a.y + AUTO_H) continue;
+            int col = x - geo_.grid;
+            if (col < 0) {
+                if (btn == 0) auto_menu((int)i, 0, x, y);
+                drag_ = -1;
+                return;
+            }
+            drag_ = -1;
+            if (col >= geo_.visible * 4) return;
+            double bar = 1 + geo_.first_bar + col / 4.0, old = 0;
+            for (auto& p : a.pts)
+                if ((int)std::floor((p.bar - 1) * 4 + 1e-9) == geo_.first_bar * 4 + col) old = p.bar;
+            if (btn == 2) {  // remove the point
+                if (old > 0) done_.push_back("auto " + a.name + " rm " + fmt(old, 2));
+                return;
+            }
+            double f = (AUTO_H - (y - a.y) - 0.5) / AUTO_H;
+            if (old > 0) bar = old, f = auto_frac(a, std::find_if(a.pts.begin(), a.pts.end(), [&](auto& p) { return p.bar == old; })->value);
+            auto_drag_ = {true, false, (int)i, old, bar, f};
+            drag_ = 0;
+            return;
         }
         if (geo_.song && row_ok && x < geo_.grid) done_.push_back("switch " + std::to_string(geo_.row[y])), drag_ = -1;
         if (drag_ < 0) return;
@@ -306,7 +390,7 @@ void Tui::mouse(int b, int x, int y, bool release) {
             auto& texts = geo_.texts[press_track_ - 1];
             std::string t = texts.empty() ? "." : texts[step % texts.size()];
             if (t[0] != '.') {
-                vel_base_ = t[0] == 'X' ? 9 : t[0] == 'o' ? 4 : isdigit((unsigned char)t[0]) ? t[0] - '0' : 7;
+                vel_base_ = t[0] == 'X' ? 9 : t[0] == 'o' ? 4 : t[0] == '_' ? 1 : isdigit((unsigned char)t[0]) ? t[0] - '0' : 7;
                 vel_rest_ = t.substr(1);
             }
             vel_digit_ = vel_base_;
@@ -329,6 +413,15 @@ void Tui::finish_drag() {
         else if (val_.kind == ValDrag::TRACK_GAIN)  // no drag: a click
             cmd = "track " + std::to_string(val_.track) + (geo_.info[val_.track - 1].mute ? " unmute" : " mute");
         val_.on = false;
+    }
+    if (auto_drag_.on) {
+        auto& a = geo_.autos[auto_drag_.idx];
+        std::string pre = "auto " + a.name + " ";
+        if (auto_drag_.moved || auto_drag_.old_bar == 0) {
+            if (auto_drag_.old_bar > 0 && auto_drag_.old_bar != auto_drag_.bar) cmd = pre + "rm " + fmt(auto_drag_.old_bar, 2) + " ; ";
+            cmd += pre + "set " + fmt(auto_drag_.bar, 2) + " " + fmt(auto_val(a, auto_drag_.f), a.hi - a.lo < 10 ? 3 : 2);
+        }
+        auto_drag_.on = false;
     }
     if (loop_mode_) {
         if (loop_pf_ != geo_.loop_from - 1 || loop_pt_ != geo_.loop_to - 1)
@@ -367,6 +460,8 @@ void Tui::key(const std::string& seq) {
     auto next = [&](size_t p) { do p++; while (p < input_.size() && (input_[p] & 0xC0) == 0x80); return p; };
     auto prev = [&](size_t p) { do p--; while (p > 0 && (input_[p] & 0xC0) == 0x80); return p; };
     auto is = [&](std::initializer_list<const char*> l) { return std::any_of(l.begin(), l.end(), [&](auto* x) { return seq == x; }); };
+    if (env_.open && !seq.starts_with("\x1b[<")) return env_key(seq);
+    if (grid_.open && !seq.starts_with("\x1b[<")) return grid_key(seq);
     if (popup_.open && !seq.starts_with("\x1b[<")) {  // the menu has the keyboard
         int n = (int)popup_.shown.size(), at = popup_.sel;
         if (seq == "\x1b[A") at--;
@@ -375,11 +470,19 @@ void Tui::key(const std::string& seq) {
         else if (seq == "\x1b[6~") at += 8;
         else if (is({"\x1b[H", "\x1b[1~", "\x1bOH"})) at = 0;
         else if (is({"\x1b[F", "\x1b[4~", "\x1bOF"})) at = n;
-        else if (is({"\x1b[1;3A", "\x1b[1;3B", "\x1b[1;4A", "\x1b[1;4B"})) {  // Alt+Up/Down: the value under the selection
+        else if (is({"\x1b[1;3A", "\x1b[1;3B", "\x1b[1;4A", "\x1b[1;4B", "\x1b[1;7A", "\x1b[1;7B", "\x1b[1;8A", "\x1b[1;8B"})) {  // Alt+Up/Down: the value under the selection
             if (popup_.sel < n && popup_.items[popup_.shown[popup_.sel]].step) {
-                std::string cmd = popup_.items[popup_.shown[popup_.sel]].step(seq[5] == 'A' ? 1 : -1, seq[4] == '4');
+                std::string cmd = popup_.items[popup_.shown[popup_.sel]].step(seq[5] == 'A' ? 1 : -1, seq[4] >= '7' ? FINE : seq[4] == '4' ? COARSE : NORMAL);
                 if (!cmd.empty()) done_.push_back(cmd), refresh_menu_ = true;
             }
+            return;
+        } else if (menu_stack_.empty() && popup_.sel < n && popup_.items[popup_.shown[popup_.sel]].step &&
+                   (seq.size() == 3 || (seq.size() == 6 && seq.starts_with("\x1b[1;"))) && (seq.back() == 'C' || seq.back() == 'D') &&
+                   (seq.back() == 'D' || !popup_.items[popup_.shown[popup_.sel]].sub)) {
+            // in the top menu, where Left/Right do not navigate: Left/Right change the value like Alt+Down/Up
+            char mod = seq.size() == 6 ? seq[4] : '1';
+            std::string cmd = popup_.items[popup_.shown[popup_.sel]].step(seq.back() == 'C' ? 1 : -1, mod == '5' || mod >= '7' ? FINE : mod == '2' || mod == '4' ? COARSE : NORMAL);
+            if (!cmd.empty()) done_.push_back(cmd), refresh_menu_ = true;
             return;
         } else if (seq == "\x1b[C") {  // right: into a submenu
             if (popup_.sel < n && popup_.items[popup_.shown[popup_.sel]].sub) choose();
@@ -387,6 +490,8 @@ void Tui::key(const std::string& seq) {
         } else if (seq == "\x1b[D") {  // left: back to the menu above, or close
             if (menu_stack_.empty()) popup_.open = false;
             else popup_ = std::move(menu_stack_.back()), menu_stack_.pop_back();
+            return;
+        } else if (seq == "\x1b[3~" && reset_item()) {
             return;
         } else if (seq == "\x1b[3~" && popup_.sel < n && !popup_.items[popup_.shown[popup_.sel]].del.empty()) {
             done_.push_back(popup_.items[popup_.shown[popup_.sel]].del);
@@ -441,17 +546,52 @@ std::vector<std::string> Tui::read_lines() {
         } else if (c == 27) {
             esc_ = "\x1b";
             esc_at_ = std::chrono::steady_clock::now();
-        } else if (c == 0) {  // Ctrl+Space: play or stop; in the song view play or pause
-            done_.push_back(geo_.playing ? (geo_.song ? "pause" : "stop") : geo_.song ? "play" : "rewind ; play");
+        } else if (c == 0) {  // Ctrl+Space: play from the start (of the pattern, in the song view of the loop)
+            done_.push_back("stop ; play");
+        } else if (env_.open) {  // the envelope editor: Enter closes, Tab walks through the values
+            if (c == '\r' || c == '\n') env_.open = false;
+            else if (c == '\t') env_.sel = (env_.sel + 1) % (env_.page ? 8 : 4);
+            else if (c == 'f') env_.page ^= 1, env_.sel = 0, env_.drag = false;
+            else if (c == 'b' && env_.track >= 1 && env_.track <= (int)geo_.info.size())
+                done_.push_back(env_cmd() + "envelope bypass " + (env_of(geo_.info[env_.track - 1]).bypass ? "off" : "on"));
+        } else if (grid_.open) {  // the grid view: Enter types the value of the selected cell (in the cell), 0 and Backspace reset it
+            if (grid_.groups.empty()) grid_.open = false;
+            else if (grid_.editing) {
+                if (c == '\r' || c == '\n') {
+                    if (!grid_.input.empty()) done_.push_back(grid_cmd() + grid_.input);
+                    grid_.editing = false;
+                } else if (c == 127 || c == 8) {
+                    while (!grid_.input.empty() && (grid_.input.back() & 0xC0) == 0x80) grid_.input.pop_back();
+                    if (!grid_.input.empty()) grid_.input.pop_back();
+                } else if ((unsigned char)c >= 32) grid_.input += c;
+            }
+            else if (c == 'l') grid_.open = false, fx_menu({grid_.y, 0, 0, grid_.track, grid_.pos - 1}, grid_.x, grid_.y, true);
+            else if (c == 'm' || c == 's') fx_switch(grid_.track, grid_.pos - 1, c == 's');
+            else if (c == '\r' || c == '\n') grid_.editing = true, grid_.input.clear();
+            else if (c == 127 || c == 8 || c == '0') {
+                std::string d = default_for ? default_for("fx " + grid_owner() + " " + std::to_string(grid_.pos) + " " + grid_.cells[grid_.groups[grid_.group][grid_.idx]].id) : "";
+                if (!d.empty()) done_.push_back(grid_cmd() + d);
+            }
         } else if (popup_.open) {  // typing filters the menu
-            if (c == '\r' || c == '\n') choose();
-            else if (c == 127 || c == 8) {
-                while (!popup_.filter.empty() && (popup_.filter.back() & 0xC0) == 0x80) popup_.filter.pop_back();
-                if (!popup_.filter.empty()) popup_.filter.pop_back();
-                refilter();
+            if (c == '\r' || c == '\n') {
+                bool value = popup_.sel < (int)popup_.shown.size() && popup_.items[popup_.shown[popup_.sel]].edit && popup_.items[popup_.shown[popup_.sel]].step;
+                if (popup_.typing_value && !popup_.filter.empty()) set_typed_value();
+                else if (popup_.typing_value) popup_.typing_value = false, refilter();
+                else if (value && popup_.filter.empty()) popup_.typing_value = true;  // a value: Enter makes it typeable, the menu stays
+                else choose();
+            } else if (c == 127 || c == 8) {
+                if (popup_.filter.empty()) reset_item();
+                else {
+                    while (!popup_.filter.empty() && (popup_.filter.back() & 0xC0) == 0x80) popup_.filter.pop_back();
+                    popup_.filter.pop_back();
+                    if (popup_.filter.empty()) popup_.typing_value = false;
+                    if (!popup_.typing_value) refilter();
+                }
             } else if ((unsigned char)c >= 32) {
+                bool value = popup_.sel < (int)popup_.shown.size() && popup_.items[popup_.shown[popup_.sel]].edit && popup_.items[popup_.shown[popup_.sel]].step;
+                if (popup_.filter.empty() && value && strchr("0123456789+-.", c)) popup_.typing_value = true;  // a number: the value of the selected item
                 popup_.filter += c;
-                refilter();
+                if (!popup_.typing_value) refilter();
             }
         } else if (c == '\t') {
             done_.push_back(geo_.song ? "view pattern" : "view song");
@@ -461,9 +601,12 @@ std::vector<std::string> Tui::read_lines() {
         } else if (!typing()) {  // the keys drive the cursor
             fix_cursor();
             if (c == '\r' || c == '\n') enter_key();
-            else if (c == ' ') toggle_key();
+            else if (c == 'x' || c == 'o' || c == '.') set_key(c == '.' ? "." : std::string(1, c));
+            else if (c == 'd' && geo_.song && auto_row() >= 0) auto_target_menu(auto_row(), cx_, cy_, true);
+            else if (c == 'm' || c == 's') mute_key(c == 's');
+            else if (c == ' ') done_.push_back(geo_.playing ? "pause" : "play");
             else if (c == 127 || c == 8) clear_key();
-            else if (c >= '1' && c <= '9') digit_key(c - '0');
+            else if (c >= '0' && c <= '9') digit_key(c - '0');
         } else if (c == '\r' || c == '\n') {
             if (!input_.empty()) {
                 history_.push_back(input_);
@@ -491,6 +634,7 @@ std::vector<std::string> Tui::read_lines() {
 }
 
 void Tui::draw(const Model& m, const Runtime& rt, bool jack) {
+    pulse_bpm = m.bpm;
     winsize ws{};
     ioctl(1, TIOCGWINSZ, &ws);
     int W = ws.ws_col ? ws.ws_col : 80, H = ws.ws_row ? ws.ws_row : 24;
@@ -507,8 +651,16 @@ void Tui::draw(const Model& m, const Runtime& rt, bool jack) {
     // The area below the grid is the same height in both views: the info area (a step with everything on it needs 8
     // lines) or, with the console open, as much of the log.
     int bottom = std::clamp(H - 14, 0, 9);
-    info_rows_ = console_ ? 0 : bottom;
     log_rows_ = std::max(5, bottom - 2);
+    // The console slides open and shut: the log grows from the command line upwards (about 0.2 s).
+    auto now = std::chrono::steady_clock::now();
+    float dt = std::chrono::duration<float>(now - anim_at_).count();
+    anim_at_ = now;
+    slide_ = std::clamp(slide_ + (console_ ? dt : -dt) / 0.2f, 0.f, 1.f);
+    float eased = slide_ * slide_ * (3 - 2 * slide_);
+    cons_ = console_ || slide_ > 0;
+    slide_rows_ = (int)std::lround(eased * log_rows_);
+    info_rows_ = cons_ ? 0 : bottom;
     geo_.song = m.song_view;
     geo_.playing = m.playing;
     geo_.patterns = (int)m.patterns.size();
@@ -517,7 +669,7 @@ void Tui::draw(const Model& m, const Runtime& rt, bool jack) {
     geo_.cur_empty = std::none_of(m.tracks.begin(), m.tracks.end(), [&](const TrackModel& t) {
         std::string err;
         auto pat = parse_pattern(t.steps[m.cur].pattern, err);
-        return std::any_of(pat.begin(), pat.end(), [](const Step& s) { return s.vel > 0; });
+        return std::any_of(pat.begin(), pat.end(), [](const Step& s) { return s.vel > 0 || s.silent; });
     });
     int pos = (int)rt.engine.position.load();
     int step = m.song_view ? pos : pos % (m.bars() * STEPS_PER_BAR);
@@ -553,14 +705,14 @@ void Tui::draw(const Model& m, const Runtime& rt, bool jack) {
     if (m.song_view) song_body(m, rt, W, H, step, lines);
     else pattern_body(m, rt, W, step, lines);
 
-    int reserve = console_ ? 4 + log_rows_ : 2 + info_rows_;  // below the body: the separator and the command line box, or the separator, the info and one line
+    int reserve = cons_ ? 4 + slide_rows_ : 2 + info_rows_;  // below the body: the separator and the command line box, or the separator, the info and one line
     if ((int)lines.size() > H - reserve) lines.resize(std::max(0, H - reserve));
     std::string place;  // where the terminal cursor goes: in the command line, else hidden
-    if (console_) {
-        while ((int)lines.size() < H - 4 - log_rows_) lines.push_back("");
+    if (cons_) {
+        while ((int)lines.size() < H - 4 - slide_rows_) lines.push_back("");
         lines.push_back("\x1b[2m" + repeat("─", W) + "\x1b[0m");
 
-        int log_rows = std::min(log_rows_, H - 3 - (int)lines.size());
+        int log_rows = std::min(slide_rows_, H - 3 - (int)lines.size());
         scroll_ = std::clamp(scroll_, 0, std::max(0, (int)log_.size() - log_rows));
         int end = (int)log_.size() - scroll_, begin = std::max(0, end - log_rows);
         for (int i = 0; i < log_rows - (end - begin); i++) lines.push_back("");
@@ -604,6 +756,8 @@ void Tui::draw(const Model& m, const Runtime& rt, bool jack) {
 
     for (int i = 0; i < (int)lines.size() && i < H; i++) out += lines[i] + "\x1b[K" + (i < H - 1 ? "\r\n" : "");
     if (popup_.open) draw_popup(W, H, out);
+    if (env_.open) draw_envelope(W, H, rt, out);
+    if (grid_.open) draw_grid(W, H, out);
     out += place;
     for (size_t off = 0; off < out.size();) {
         ssize_t w = write(1, out.data() + off, out.size() - off);
@@ -618,6 +772,24 @@ void Tui::refilter() {
     for (size_t i = 0; i < popup_.items.size(); i++)
         if (f.empty() || lower(popup_.items[i].label + " " + popup_.items[i].info).find(f) != std::string::npos) popup_.shown.push_back((int)i);
     popup_.sel = popup_.top = 0;
+}
+
+// Backspace, Del or 0 on a value in a menu: back to its default. False if the item has none.
+bool Tui::reset_item() {
+    if (popup_.sel >= (int)popup_.shown.size()) return false;
+    auto& it = popup_.items[popup_.shown[popup_.sel]];
+    if (it.reset.empty()) return false;
+    done_.push_back(it.reset);
+    refresh_menu_ = true;
+    return true;
+}
+
+// Enter after typing a number in a menu: it is the value of the selected item. The menu stays.
+void Tui::set_typed_value() {
+    if (popup_.sel < (int)popup_.shown.size()) done_.push_back(popup_.items[popup_.shown[popup_.sel]].cmd + popup_.filter);
+    popup_.filter.clear();
+    popup_.typing_value = false;
+    refresh_menu_ = true;
 }
 
 void Tui::choose() {
@@ -645,19 +817,22 @@ void Tui::refresh_menu() {
     old.rebuild();
     in_sub_ = false;
     popup_.filter = old.filter;
-    refilter();
+    popup_.typing_value = old.typing_value;
+    if (!popup_.typing_value) refilter();
     popup_.sel = std::clamp(old.sel, 0, std::max(0, (int)popup_.shown.size() - 1));
     popup_.top = old.top;
 }
 
-void Tui::open_menu(const std::string& title, std::vector<Popup::Item> items, const std::string& current, int x, int y) {
+void Tui::open_menu(const std::string& title, std::vector<Popup::Item> items, const std::string& current, int x, int y, const std::string& filter) {
     if (!in_sub_) menu_stack_.clear();
     popup_ = {};
     popup_.open = true;
     popup_.title = title;
     popup_.items = std::move(items);
     popup_.ax = x, popup_.ay = y;
+    popup_.filter = filter;
     refilter();
+    if (popup_.shown.empty() && !filter.empty()) popup_.filter.clear(), refilter();  // a filter that finds nothing is no help
     for (size_t i = 0; i < popup_.shown.size(); i++)
         if (popup_.items[popup_.shown[i]].label == current) popup_.sel = (int)i;
 }
@@ -665,18 +840,28 @@ void Tui::open_menu(const std::string& title, std::vector<Popup::Item> items, co
 namespace {
 std::string quoted(const std::string& s) { return "\"" + s + "\""; }
 
+// The samples a track's name selects (its default filter): those with the name in the file name, any case.
+// All of them if there is none.
+std::vector<std::string> samples_for(const std::string& track, std::vector<std::string> names) {
+    std::vector<std::string> hit;
+    for (auto& n : names)
+        if (lower(n).find(lower(track)) != std::string::npos) hit.push_back(n);
+    return hit.empty() ? names : hit;
+}
+
 // An LFO rate one step faster (dir > 0) or slower: note values along 1/32 .. 8 bars (keeping t and d), free
-// rates by 0.1 hz (Shift 1). Shift on note values takes 4 steps. "" if it stays.
-std::string step_rate(const std::string& r, int dir, bool shift) {
+// rates by 0.1 hz (coarse: whole hz, fine: 0.01). Coarse on note values takes 4 steps. "" if it stays.
+std::string step_rate(const std::string& r, int dir, int grain) {
     if (r.ends_with("hz")) {
-        double v = std::max(0.1, std::round((atof(r.c_str()) + dir * (shift ? 1 : 0.1)) * 10) / 10);
-        return fmt(v, 1) + "hz";
+        double hz = atof(r.c_str()), v = grain > 0 ? snap_step(hz, 1, dir) : hz + dir * (grain < 0 ? 0.01 : 0.1);
+        v = std::max(grain < 0 ? 0.01 : 0.1, std::round(v * 100) / 100);
+        return fmt(v, 2) + "hz";
     }
     static const std::vector<std::string> notes = {"8", "4", "2", "1", "1/2", "1/4", "1/8", "1/16", "1/32"};  // slow to fast
     std::string suffix = !r.empty() && (r.back() == 't' || r.back() == 'd') ? r.substr(r.size() - 1) : "";
     auto at = std::find(notes.begin(), notes.end(), r.substr(0, r.size() - suffix.size()));
     if (at == notes.end()) return "";
-    int to = std::clamp((int)(at - notes.begin()) + dir * (shift ? 4 : 1), 0, (int)notes.size() - 1);
+    int to = std::clamp((int)(at - notes.begin()) + dir * (grain > 0 ? 4 : 1), 0, (int)notes.size() - 1);
     return to == at - notes.begin() ? "" : notes[to] + suffix;
 }
 
@@ -702,13 +887,20 @@ void Tui::name_menu(int n, int x, int y) {
             items.push_back({name, info, track + " synth " + name});
         current = t.fx.empty() ? "" : t.fx[0].first;
         title += "instrument";
-    } else {
+    } else {  // the parts of a sample track; the samples themselves are one level down
+        std::vector<Popup::Item> opts;
         for (auto& [name, info] : choices ? choices("sample") : std::vector<std::pair<std::string, std::string>>{})
-            items.push_back({name, info, track + " sample " + quoted(name)});
+            opts.push_back({name, info, track + " sample " + quoted(name)});
         std::vector<std::string> names;
-        for (auto& it : items) names.push_back(it.label);
-        current = menu_name(t.sample, names);
-        title += "sample";
+        for (auto& it : opts) names.push_back(it.label);
+        std::string sample = menu_name(t.sample, names);
+        Popup::Item pick{"sample…", sample, ""};
+        pick.sub = [this, title = t.name + " · sample", opts, sample, x, y, name = t.name] { open_menu(title, opts, sample, x, y, name); };
+        items.push_back(std::move(pick));
+        Popup::Item env{"envelope…", t.env.bypass ? "bypassed" : "attack, decay, sustain, release of each hit", ""};
+        env.sub = [this, n] { open_envelope(n); };
+        items.push_back(std::move(env));
+        title += "track";
     }
     items.push_back({t.free ? "● free" : "  free", "its own length, ignores the loop", track + " free " + (t.free ? "off" : "on")});
     if (!items.empty()) open_menu(title, std::move(items), current, x, y);
@@ -728,8 +920,9 @@ void Tui::pattern_menu(int x, int y) {
 }
 
 // Click on an effect: its params (choosing one asks for the value in the console), then bypass, remove and replace;
-// on a synth's instrument: its params and the instrument. On the "+": add an effect.
-void Tui::fx_menu(const FxHit& f, int x, int y) {
+// on a synth's instrument: its params and the instrument. On the "+": add an effect. A plugin with param groups opens its
+// grid instead (`menu`: the menu anyway, m in the grid).
+void Tui::fx_menu(const FxHit& f, int x, int y, bool menu) {
     bool master = f.track < 0;
     std::string pre = master ? "master fx " : "track " + std::to_string(f.track) + " fx ";
     auto& chain = master ? geo_.master_fx : geo_.info[f.track - 1].fx;
@@ -741,15 +934,26 @@ void Tui::fx_menu(const FxHit& f, int x, int y) {
         return;
     }
     std::string pos = std::to_string(f.idx + 1), count = std::to_string(chain.size());
+    if (!menu && fx_grid && !fx_grid(master ? "master" : std::to_string(f.track), pos).cells.empty()) return open_grid(f.track, f.idx + 1, x, y);
     bool instrument = !master && f.idx == 0 && geo_.info[f.track - 1].kind == "synth";
-    for (auto& [name, info] : list("fx " + (master ? std::string("master") : std::to_string(f.track)) + " " + pos))
+    for (auto& [name, info] : list("fx " + (master ? std::string("master") : std::to_string(f.track)) + " " + pos)) {
         items.push_back({name, info, pre + pos + " " + name + " ", true});
+        items.back().step = [this, what = std::string("fx ") + (master ? "master" : std::to_string(f.track)) + " " + pos + " " + name, cmd = pre + pos + " " + name + " "](int dir, int grain) -> std::string {
+            std::string v = step_value ? step_value(what, std::nan(""), dir, grain) : "";
+            return v.empty() ? "" : cmd + v;
+        };
+        if (std::string d = default_for ? default_for("fx " + std::string(master ? "master" : std::to_string(f.track)) + " " + pos + " " + name) : ""; !d.empty())
+            items.back().reset = pre + pos + " " + name + " " + d;
+    }
     auto submenu = [&](const std::string& label, const std::string& info, const std::string& title, std::vector<Popup::Item> opts, const std::string& current) {
         Popup::Item it{label, info, ""};
         it.sub = [this, title, opts, current, x, y] { open_menu(title, opts, current, x, y); };
         items.push_back(std::move(it));
     };
-    std::vector<Popup::Item> opts;
+    std::vector<Popup::Item> opts{{"save…", "all params under a name", pre + pos + " preset save ", true}};
+    for (auto& [name, info] : list("preset " + (master ? std::string("master") : std::to_string(f.track)) + " " + pos)) opts.push_back({name, "load", pre + pos + " preset load " + name});
+    submenu("presets…", "save and load", chain[f.idx].first + " · presets", opts, "");
+    opts.clear();
     if (instrument) {
         for (auto& [name, info] : list("instrument")) opts.push_back({name, info, "track " + std::to_string(f.track) + " synth " + name});
         submenu("instrument…", "change it", chain[0].first + " · instrument", opts, chain[0].first);
@@ -762,6 +966,7 @@ void Tui::fx_menu(const FxHit& f, int x, int y) {
         submenu("replace…", "with another effect", chain[f.idx].first + " · replace", opts, "");
     }
     open_menu(chain[f.idx].first, std::move(items), "", x, y);
+    popup_.rebuild = [this, f, x, y] { fx_menu(f, x, y, true); };
 }
 
 // An LFO's menus: the name (everything), the shape and rate (its settings), the routes. Alt+Up/Down changes the
@@ -785,27 +990,33 @@ void Tui::lfo_menu(int i, int part, int x, int y) {
             return items.back();
         };
         auto choice = [&](const std::string& cmd, const std::vector<std::string>& all, const std::string& cur) {  // Alt+Up/Down walks the list
-            return [cmd, all, cur](int dir, bool) {
+            return [cmd, all, cur](int dir, int) {
                 int to = std::clamp((int)(std::find(all.begin(), all.end(), cur) - all.begin()) + dir, 0, (int)all.size() - 1);
                 return all[to] == cur ? "" : cmd + all[to];
             };
         };
-        submenu("shape", l.shape, opts, l.shape).step = [pre, cur = l.shape](int dir, bool) {
+        submenu("shape", l.shape, opts, l.shape).step = [pre, cur = l.shape](int dir, int) {
             int to = std::clamp((int)(std::find(shapes.begin(), shapes.end(), cur) - shapes.begin()) + dir, 0, (int)shapes.size() - 1);
             return shapes[to] == cur ? "" : pre + "shape " + shapes[to];
         };
         items.push_back({"rate", l.rate, pre + "rate ", true});
-        items.back().step = [pre, r = l.rate](int dir, bool shift) {
-            std::string n = step_rate(r, dir, shift);
+        items.back().reset = pre + "rate " + LfoModel{}.rate;
+        items.back().step = [pre, r = l.rate](int dir, int grain) {
+            std::string n = step_rate(r, dir, grain);
             return n.empty() ? "" : pre + "rate " + n;
         };
         items.push_back({"depth", fmt(l.depth), pre + "depth ", true});
-        items.back().step = [pre, d = l.depth](int dir, bool shift) {
-            double v = std::clamp(std::round((d + dir * (shift ? 0.1 : 0.01)) * 100) / 100, 0.0, 1.0);
-            return v == d ? "" : pre + "depth " + fmt(v);
+        items.back().reset = pre + "depth " + fmt(LfoModel{}.depth);
+        items.back().step = [pre, d = l.depth](int dir, int grain) {
+            double v = std::clamp(std::round((grain > 0 ? snap_step(d, 0.1, dir) : d + dir * (grain < 0 ? 0.001 : 0.01)) * 1000) / 1000, 0.0, 1.0);
+            return v == d ? "" : pre + "depth " + fmt(v, 3);
         };
         items.push_back({"phase", fmt(l.phase) + "°", pre + "phase ", true});
-        items.back().step = [pre, p = l.phase](int dir, bool shift) { return pre + "phase " + fmt(std::fmod(std::fmod(p + dir * (shift ? 10 : 1), 360) + 360, 360)); };
+        items.back().reset = pre + "phase " + fmt(LfoModel{}.phase);
+        items.back().step = [pre, p = l.phase](int dir, int grain) {
+            double v = grain > 0 ? snap_step(p, 10, dir) : p + dir * (grain < 0 ? 0.1 : 1);
+            return pre + "phase " + fmt(std::fmod(std::fmod(v, 360) + 360, 360), 1);
+        };
         items.push_back({"polarity", l.uni ? "uni 0..1" : "bi -1..1", pre + "polarity " + (l.uni ? "bi" : "uni")});
         items.back().step = choice(pre + "polarity ", {"bi", "uni"}, l.uni ? "uni" : "bi");
         items.push_back({"reset", l.reset ? "on: restarts every loop" : "off", pre + "reset " + (l.reset ? "off" : "on")});
@@ -819,8 +1030,10 @@ void Tui::lfo_menu(int i, int part, int x, int y) {
     if (part != 1) {
         for (auto& [target, amount] : l.routes) {
             items.push_back({"→ " + target, fmt(amount), pre + "to " + target + " ", true, pre + "unmap " + target});
-            items.back().step = [pre, target = target, a = (double)amount](int dir, bool shift) {
-                return pre + "to " + target + " " + fmt(a + dir * std::max(0.1, std::fabs(a) / 20.0) * (shift ? 10 : 1));
+            items.back().step = [pre, target = target, a = (double)amount](int dir, int grain) {
+                double step = std::max(0.1, std::fabs(a) / 20.0);
+                double v = grain > 0 ? snap_step(a, std::pow(10, std::floor(std::log10(std::max(std::fabs(a), 1.0)))), dir) : a + dir * step * (grain < 0 ? 0.1 : 1);
+                return pre + "to " + target + " " + fmt(v, grain < 0 ? 3 : 2);
             };
         }
         items.push_back({"+ route", "type the target and amount", pre + "to ", true});
@@ -843,9 +1056,13 @@ void Tui::free_menu(int x, int y) {
 // ---------------------------------------------------------------- keyboard cursor
 
 bool Tui::escape() {
+    if (env_.open) return env_.open = false, true;
+    if (grid_.open) return grid_.editing ? grid_.editing = false : grid_.open = false, true;
+    if (popup_.open && popup_.typing_value) return popup_.typing_value = false, popup_.filter.clear(), refilter(), true;  // only the typing ends
     if (popup_.open) return popup_.open = false, true;
     if (prompt_) return prompt_ = false, input_.clear(), cursor_ = 0, true;
-    return false;
+    if (console_) return console_ = false, true;  // like ^
+    return console_ = true;  // nothing to close: Esc opens the console
 }
 
 // One line to type in place of the message line (a value, the rest of a command); Enter runs it, Esc cancels.
@@ -940,17 +1157,19 @@ std::string Tui::step_text(int track, int step) const {
 void Tui::move(int dx, int dy, bool select, bool far) {
     if (geo_.song) {  // the selection is bars of one row
         int n = far ? 4 : 1;
-        if (dx) song_cur_bar_ = std::clamp(song_cur_bar_ + dx * n, 0, MAX_SONG_BARS - 1);
-        if (dy) song_cur_row_ = std::clamp(song_cur_row_ + dy * n, 0, std::max(0, geo_.patterns - 1));
+        if (dx && song_label_) song_label_ = dx < 0;
+        else if (dx < 0 && song_cur_bar_ == 0 && auto_row() >= 0) song_label_ = true;
+        else if (dx) song_cur_bar_ = std::clamp(song_cur_bar_ + dx * n, 0, MAX_SONG_BARS - 1);
+        if (dy) song_cur_row_ = std::clamp(song_cur_row_ + dy * n, 0, std::max(0, geo_.patterns + (int)geo_.autos.size()));
         if (!select || dy) song_anchor_ = song_cur_bar_;
         song_follow_ = true;
         return;
     }
     Cur to = cur_;
     int t = row_track(cur_.row);
-    if (select && far && dx && cur_.kind == Cur::STEP && t > 0) {  // whole blocks: 8 steps to the right; up and down stay one row
+    if (select && far && dx && cur_.kind == Cur::STEP && t > 0) {  // whole blocks: 16 steps to the right; up and down stay one row
         int last = geo_.nsteps[t - 1] - 1;
-        to.idx = std::clamp(dx > 0 ? (cur_.idx % 8 == 7 ? cur_.idx + 8 : cur_.idx | 7) : (cur_.idx % 8 == 0 ? cur_.idx - 8 : cur_.idx & ~7), 0, last);
+        to.idx = std::clamp(dx > 0 ? (cur_.idx % 16 == 15 ? cur_.idx + 16 : cur_.idx | 15) : (cur_.idx % 16 == 0 ? cur_.idx - 16 : cur_.idx & ~15), 0, last);
     } else if (dx) {
         auto c = cells(cur_.row);
         auto it = std::find(c.begin(), c.end(), cur_);
@@ -958,11 +1177,18 @@ void Tui::move(int dx, int dy, bool select, bool far) {
         int last = (int)c.size() - 1, i = (int)(it - c.begin());
         if (!far) {
             to = c[std::clamp(i + dx, 0, last)];
-        } else {  // to the start of the next or this cell group: 8 steps, the effects, a single cell
-            auto start = [&](const Cur& k) { return k.kind == Cur::STEP ? k.idx % 8 == 0 : k.kind == Cur::FX ? k.idx == 0 : true; };
+            if (dx < 0 && i == 0 && !select) to = c[last];  // one more to the left of the first cell: the last, on a track the effects
+            if (dx > 0 && i == last && !select) to = c[0];  // and the other way round
+        } else {  // to the start of the next or this cell group: 16 steps, the effects, a single cell
+            auto start = [&](const Cur& k) { return k.kind == Cur::STEP ? k.idx % 16 == 0 : k.kind == Cur::FX ? k.idx == 0 : true; };
+            // A Shift jump into the steps, followed at once by another (Shift still held; the terminal does not tell),
+            // goes through them to the next part. After a pause it is a jump within the steps again.
+            auto now = std::chrono::steady_clock::now();
+            bool through = shift_in_.on && shift_in_.at == cur_ && now - shift_in_.t < std::chrono::milliseconds(600);
             int j = std::clamp(i + dx, 0, last);
-            while (j > 0 && j < last && !start(c[j])) j += dx;
+            while (j > 0 && j < last && (!start(c[j]) || (through && c[j].kind == Cur::STEP))) j += dx;
             to = c[j];
+            shift_in_ = {cur_.kind != Cur::STEP && to.kind == Cur::STEP, to, now};
         }
     } else {
         to = place(far && !select ? far_row(cur_.row, dy) : cur_.row + dy, cur_.kind, cur_.idx);
@@ -983,36 +1209,86 @@ std::vector<std::pair<int, int>> Tui::selected_steps() const {
     return r;
 }
 
-// Space: set or clear the selected steps (as the first one is not), a song bar, mute a track, bypass an effect.
-void Tui::toggle_key() {
+// x, .: set or clear the selected steps (or the selected song bars).
+void Tui::set_key(const std::string& sym) {
+    bool on = sym != ".";
     std::vector<std::string> cmds;
-    int t = row_track(cur_.row);
-    if (geo_.song) {
-        int a = std::min(song_cur_bar_, song_anchor_) + 1, b = std::max(song_cur_bar_, song_anchor_) + 1;
-        std::string bars = std::to_string(a) + " " + std::to_string(b);
-        bool set = song_cur_bar_ < (int)geo_.song_bars.size() && geo_.song_bars[song_cur_bar_] == song_cur_row_;
-        cmds.push_back(set ? "song rm " + bars : "song set " + std::to_string(song_cur_row_ + 1) + " " + bars);
+    if (geo_.song && song_cur_row_ >= geo_.patterns) {  // an automation: a point at the cursor bar (on the curve), or none
+        int i = auto_row();
+        if (i >= 0 && !song_label_) {
+            auto& a = geo_.autos[i];
+            std::string at = fmt(song_cur_bar_ + 1, 0);
+            bool has = std::any_of(a.pts.begin(), a.pts.end(), [&](auto& p) { return p.bar == song_cur_bar_ + 1; });
+            if (on && !has) cmds.push_back("auto " + a.name + " set " + at + " " + fmt(auto_at(a, song_cur_bar_ + 1), a.hi - a.lo < 10 ? 3 : 2));
+            if (!on && has) cmds.push_back("auto " + a.name + " rm " + at);
+        }
+    } else if (geo_.song) {
+        std::string bars = std::to_string(std::min(song_cur_bar_, song_anchor_) + 1) + " " + std::to_string(std::max(song_cur_bar_, song_anchor_) + 1);
+        cmds.push_back(on ? "song set " + std::to_string(song_cur_row_ + 1) + " " + bars : "song rm " + bars);
     } else if (cur_.kind == Cur::STEP) {
-        bool set = step_text(t, cur_.idx)[0] != '.';
         auto [r0, r1, s0, s1] = sel_rect();
         for (int row = r0; row <= r1; row++) {
             int tr = row_track(row), last = std::min(s1, geo_.nsteps[tr - 1] - 1);
             if (last >= s0)
-                cmds.push_back("track " + std::to_string(tr) + " step " + std::to_string(s0 + 1) + (last > s0 ? "-" + std::to_string(last + 1) : "") + (set ? " ." : " x"));
+                cmds.push_back("track " + std::to_string(tr) + " step " + std::to_string(s0 + 1) + (last > s0 ? "-" + std::to_string(last + 1) : "") + " " + sym);
         }
-    } else if (cur_.kind == Cur::NAME) {
-        cmds.push_back("track " + std::to_string(t) + (geo_.info[t - 1].mute ? " unmute" : " mute"));
-    } else if (cur_.kind == Cur::FX) {
-        auto& chain = t < 0 ? geo_.master_fx : geo_.info[t - 1].fx;
-        if (cur_.idx < (int)chain.size())
-            cmds.push_back((t < 0 ? "master fx " : "track " + std::to_string(t) + " fx ") + std::to_string(cur_.idx + 1) + " bypass " + (chain[cur_.idx].second ? "off" : "on"));
     }
     emit(cmds);
 }
 
+// Alt+Left/Right on an effect: it swaps places with its neighbour and the cursor goes along.
+// (The instrument of a synth track stays first.)
+void Tui::fx_move(int dir) {
+    int owner = row_track(cur_.row);
+    if (owner <= 0 && owner != -1) return;
+    auto& chain = owner < 0 ? geo_.master_fx : geo_.info[owner - 1].fx;
+    int first = owner > 0 && geo_.info[owner - 1].kind == "synth", to = cur_.idx + dir;
+    if (cur_.idx < first || cur_.idx >= (int)chain.size() || to < first || to >= (int)chain.size()) return;
+    emit({(owner < 0 ? "master fx move " : "track " + std::to_string(owner) + " fx move ") + std::to_string(cur_.idx + 1) + " " + std::to_string(to + 1)});
+    cur_.idx = to;
+    anchor_ = cur_;
+}
+
+// m, s on an effect: bypass it; solo it, i.e. bypass all the others of the chain (again: bring them back).
+// (The instrument of a synth track stays as it is.)
+void Tui::fx_switch(int owner, int idx, bool solo) {
+    auto& chain = owner < 0 ? geo_.master_fx : geo_.info[owner - 1].fx;
+    if (idx < 0 || idx >= (int)chain.size()) return;
+    int first = owner > 0 && geo_.info[owner - 1].kind == "synth";  // chain[0] is the instrument
+    std::string pre = owner < 0 ? "master fx " : "track " + std::to_string(owner) + " fx ";
+    std::vector<bool> off(chain.size());
+    for (size_t i = 0; i < chain.size(); i++) off[i] = chain[i].second;
+    if (!solo) off[idx] = !off[idx];
+    else {
+        bool soloed = !off[idx];
+        for (int i = first; i < (int)chain.size(); i++)
+            if (i != idx && !off[i]) soloed = false;
+        for (int i = first; i < (int)chain.size(); i++) off[i] = i != idx && !soloed;
+        off[idx] = false;
+    }
+    std::vector<std::string> cmds;
+    for (size_t i = 0; i < chain.size(); i++)
+        if (off[i] != chain[i].second) cmds.push_back(pre + std::to_string(i + 1) + " bypass " + (off[i] ? "on" : "off"));
+    emit(cmds);
+}
+
+// m, s: mute or solo the track under the cursor (on an effect: bypass or solo it).
+void Tui::mute_key(bool solo) {
+    int t = row_track(cur_.row);
+    if (geo_.song) return;
+    if (cur_.kind == Cur::FX && (t > 0 || t == -1)) return fx_switch(t, cur_.idx, solo);
+    if (t <= 0) return;
+    auto& i = geo_.info[t - 1];
+    emit({"track " + std::to_string(t) + (solo ? (i.solo ? " unsolo" : " solo") : (i.mute ? " unmute" : " mute"))});
+}
+
 // Enter: the menu or the line to type for the cell.
 void Tui::enter_key() {
-    if (geo_.song) return;
+    if (geo_.song) {
+        if (int i = auto_row(); i >= 0) song_label_ ? auto_target_menu(i, cx_, cy_) : auto_menu(i, song_cur_bar_ + 1, cx_, cy_);
+        else if (song_cur_row_ >= geo_.patterns) auto_add_menu(cx_, cy_);
+        return;
+    }
     int t = row_track(cur_.row);
     switch (cur_.kind) {
     case Cur::PATTERN: pattern_menu(cx_, cy_); break;
@@ -1033,7 +1309,9 @@ void Tui::enter_key() {
 void Tui::clear_key() {
     std::vector<std::string> cmds;
     int t = row_track(cur_.row);
-    if (geo_.song) {
+    if (geo_.song && song_cur_row_ >= geo_.patterns) {
+        if (auto_row() >= 0) return set_key(".");
+    } else if (geo_.song) {
         cmds.push_back("song rm " + std::to_string(std::min(song_cur_bar_, song_anchor_) + 1) + " " + std::to_string(std::max(song_cur_bar_, song_anchor_) + 1));
     } else if (cur_.kind == Cur::STEP) {
         auto [r0, r1, s0, s1] = sel_rect();
@@ -1050,13 +1328,13 @@ void Tui::clear_key() {
     emit(cmds);
 }
 
-// 1-9: velocity of the selected steps; their other settings stay.
+// 1-9: velocity of the selected steps, 0: a silent step (_); their other settings stay.
 void Tui::digit_key(int d) {
     if (geo_.song || cur_.kind != Cur::STEP) return;
     std::vector<std::string> cmds;
     for (auto [t, s] : selected_steps()) {
         std::string x = step_text(t, s);
-        cmds.push_back("track " + std::to_string(t) + " step " + std::to_string(s + 1) + " " + std::to_string(d) + (x[0] == '.' ? "" : x.substr(1)));
+        cmds.push_back("track " + std::to_string(t) + " step " + std::to_string(s + 1) + " " + (d ? std::to_string(d) : "_") + (x[0] == '.' ? "" : x.substr(1)));
     }
     emit(cmds);
 }
@@ -1073,18 +1351,22 @@ void Tui::repeat_key(int dir) {
 }
 
 // Alt+Up/Down on the cell under the cursor.
-void Tui::field_key(int dir, bool shift) {
-    if (geo_.song) return;
+void Tui::field_key(int dir, int grain) {
+    if (geo_.song) return auto_step(dir, grain);
     if (cur_.kind == Cur::STEP) return repeat_key(dir);
     int t = row_track(cur_.row);
     std::string cmd;
     switch (cur_.kind) {
-    case Cur::TEMPO: cmd = "tempo " + fmt(geo_.bpm + dir * (shift ? 10 : 1)); break;
+    case Cur::TEMPO: cmd = "tempo " + fmt(grain > 0 ? snap_step(geo_.bpm, 10, dir) : geo_.bpm + dir * (grain < 0 ? 0.1 : 1)); break;
     case Cur::PATTERN:
         if (geo_.cur + dir >= 0 && geo_.cur + dir < geo_.patterns) cmd = "switch " + std::to_string(geo_.cur + dir + 1);
         break;
-    case Cur::BARS: cmd = "loop " + std::to_string(std::max(1, geo_.bars + dir * (shift ? 4 : 1))); break;
-    case Cur::GAIN: cmd = (t > 0 ? "track " + std::to_string(t) + " gain " : "master gain ") + fmt((t > 0 ? geo_.info[t - 1].gain_db : geo_.master_db) + dir * (shift ? 5 : 0.5), 1); break;
+    case Cur::BARS: cmd = "loop " + std::to_string(std::max(1, grain > 0 ? (int)snap_step(geo_.bars, 4, dir) : geo_.bars + dir)); break;
+    case Cur::GAIN: {
+        double g = t > 0 ? geo_.info[t - 1].gain_db : geo_.master_db;
+        cmd = (t > 0 ? "track " + std::to_string(t) + " gain " : "master gain ") + fmt(grain > 0 ? snap_step(g, 5, dir) : g + dir * (grain < 0 ? 0.1 : 0.5), 1);
+        break;
+    }
     case Cur::NAME: {
         auto& i = geo_.info[t - 1];
         std::string track = "track " + std::to_string(t);
@@ -1092,6 +1374,7 @@ void Tui::field_key(int dir, bool shift) {
         else if (i.kind == "sample") {
             std::vector<std::string> names;
             for (auto& [name, info] : choices ? choices("sample") : std::vector<std::pair<std::string, std::string>>{}) names.push_back(name);
+            names = samples_for(i.name, names);
             auto at = std::find(names.begin(), names.end(), menu_name(i.sample, names));
             int to = at == names.end() ? (dir > 0 ? 0 : (int)names.size() - 1) : (int)(at - names.begin()) + dir;
             if (to >= 0 && to < (int)names.size()) cmd = track + " sample " + quoted(names[to]);
@@ -1104,25 +1387,35 @@ void Tui::field_key(int dir, bool shift) {
 }
 
 // Alt+Left/Right: microtiming of the selected hits earlier or later, 1% (Shift: 10%).
-void Tui::nudge_key(int delta) {
+void Tui::nudge_key(int dir, bool coarse) {
     if (geo_.song || cur_.kind != Cur::STEP) return;
     std::vector<std::string> cmds;
     for (auto [t, s] : selected_steps()) {
-        std::string x = bump_nudge(step_text(t, s), delta);
+        std::string x = bump_nudge(step_text(t, s), dir, coarse);
         if (!x.empty()) cmds.push_back("track " + std::to_string(t) + " step " + std::to_string(s + 1) + " " + x);
     }
     emit(cmds);
 }
 
-// Arrows move the cursor, with Shift far (8 steps, 4 bars, a section of rows; not up/down while selecting), with Ctrl they extend the selection;
+// Home and End go to the first and last step of the track. Arrows move the cursor, with Shift far (16 steps, 4 bars, a section of rows; not up/down while selecting; a second Shift jump right after one into the steps goes through them), with Ctrl they extend the selection;
 // Alt+Up/Down changes the field (the repeats of a step, tempo, pattern, length, sample, MIDI channel, gain; Shift:
-// bigger steps), Alt+Left/Right the microtiming. Not for synths and effects: a setting would be lost too fast.
+// round steps, Ctrl+Alt fine ones), Alt+Left/Right the microtiming. Not for synths and effects: a setting would be lost too fast.
 bool Tui::cursor_key(const std::string& seq) {
     fix_cursor();
     auto is = [&](std::initializer_list<const char*> l) { return std::any_of(l.begin(), l.end(), [&](auto* x) { return seq == x; }); };
     if (seq == "\x1b[3~") return clear_key(), true;
     if (geo_.song && is({"\x1b[H", "\x1b[1~", "\x1bOH"})) return song_cur_bar_ = song_anchor_ = 0, song_follow_ = true, true;
     if (geo_.song && is({"\x1b[F", "\x1b[4~", "\x1bOF"})) return song_cur_bar_ = song_anchor_ = std::max(0, (int)geo_.song_bars.size() - 1), song_follow_ = true, true;
+    bool home = is({"\x1b[H", "\x1b[1~", "\x1bOH", "\x1b[1;5H"}), end = is({"\x1b[F", "\x1b[4~", "\x1bOF", "\x1b[1;5F"});
+    if (home || end) {  // the first or last step of the track (Ctrl: selecting up to it)
+        int t = row_track(cur_.row);
+        if (t <= 0) return true;
+        bool select = seq.size() > 3 && seq[4] == '5' && cur_.kind == Cur::STEP;
+        cur_ = {cur_.row, Cur::STEP, home ? 0 : geo_.nsteps[t - 1] - 1};
+        if (!select) anchor_ = cur_;
+        follow_cursor_ = true;
+        return true;
+    }
     char d = 0, mod = '1';
     if (seq.size() == 3 && seq.starts_with("\x1b[")) d = seq[2];
     else if (seq.size() == 6 && seq.starts_with("\x1b[1;")) d = seq[5], mod = seq[4];
@@ -1130,8 +1423,9 @@ bool Tui::cursor_key(const std::string& seq) {
     int dy = d == 'A' ? -1 : d == 'B' ? 1 : 0, dx = d == 'C' ? 1 : d == 'D' ? -1 : 0;
     bool shift = (mod - '1') & 1, alt = (mod - '1') & 2, ctrl = (mod - '1') & 4;  // the modifier is 1 + Shift 1 + Alt 2 + Ctrl 4
     if (alt) {
-        if (dy) field_key(-dy, shift);
-        else nudge_key(dx * (shift ? 10 : 1));
+        if (dy) field_key(-dy, ctrl ? FINE : shift ? COARSE : NORMAL);  // Ctrl alone selects, with Alt it is fine
+        else if (cur_.kind == Cur::FX) fx_move(dx);
+        else nudge_key(dx, shift && !ctrl);
     } else {
         move(dx, dy, ctrl, shift);
     }
@@ -1144,7 +1438,7 @@ namespace {
 std::vector<std::string> step_details(const std::string& t) {
     std::vector<std::string> r;
     if (t.empty() || t[0] == '.') return {"rest"};
-    r.push_back(t[0] == 'X' ? "X  accent (velocity 9)" : t[0] == 'o' ? "o  ghost note (velocity 4)" : isdigit((unsigned char)t[0]) ? std::string(1, t[0]) + "  velocity " + t[0] : "x  hit");
+    r.push_back(t[0] == 'X' ? "X  accent (velocity 9)" : t[0] == 'o' ? "o  ghost note: a hit that also applies the track's ghost lock (Enter, ghost lock)" : t[0] == '_' ? "_  silent step: no sound, but its locks, choke group and LFO triggers run, and held notes end" : isdigit((unsigned char)t[0]) ? std::string(1, t[0]) + "  velocity " + t[0] : "x  hit");
     bool repeated = false;
     for (size_t i = 1; i < t.size();) {
         char open = t[i];
@@ -1166,6 +1460,33 @@ std::vector<std::string> step_details(const std::string& t) {
 
 }  // namespace
 
+// The track's ghost lock: vel and the params a ghost note (o) offsets; choosing one asks for the offset in the console.
+void Tui::ghost_menu(int t, int x, int y) {
+    auto& info = geo_.info[t - 1];
+    std::string pre = "track " + std::to_string(t) + " ghost ";
+    std::vector<Popup::Item> items;
+    auto add = [&](const std::string& name, const std::string& info_text, const std::string& what, double offset, bool set) {
+        std::string label = (set ? "● " : "  ") + name;
+        items.push_back({label, info_text, pre + name + " ", true, set ? pre + name + " off" : ""});
+        items.back().step = [this, what, cmd = pre + name + " ", offset](int dir, int grain) -> std::string {
+            std::string v = step_value ? step_value(what, offset, dir, grain) : "";
+            return v.empty() ? "" : cmd + v;
+        };
+        if (set || name == "vel") items.back().reset = pre + name + " 0";
+    };
+    auto unit = [&](const std::string& what) { return unit_for ? unit_for(what) : std::string(); };
+    add("vel", "= " + with_unit(fmt(info.ghost_vel, 1), "%") + "  (percent points of the velocity; a hit x is 75%)", "ghost " + std::to_string(t) + " vel", info.ghost_vel, false);
+    std::set<std::string> active;
+    for (auto& [name, off] : info.ghost) {
+        active.insert(name);
+        add(name, (off > 0 ? "+" : "") + with_unit(fmt(off, 3), unit("ghost " + std::to_string(t) + " " + name)) + "  (added while a ghost note sounds)", "ghost " + std::to_string(t) + " " + name, off, true);
+    }
+    for (auto& [name, text] : choices ? choices("lock " + std::to_string(t)) : std::vector<std::pair<std::string, std::string>>{})
+        if (!active.count(name)) add(name, text, "ghost " + std::to_string(t) + " " + name, 0, false);
+    open_menu("ghost lock · " + info.name, std::move(items), "", x, y);
+    popup_.rebuild = [this, t, x, y] { ghost_menu(t, x, y); };
+}
+
 // Enter on a step: its parameter locks (● = set here); choosing one asks for the value in the console.
 void Tui::lock_menu(int x, int y) {
     int t = row_track(cur_.row);
@@ -1179,10 +1500,25 @@ void Tui::lock_menu(int x, int y) {
     for (auto& l : geo_.locks[t - 1])
         if (l.step == at) {
             active.insert(l.name);
-            items.push_back({"● " + l.name, "= " + fmt(l.value) + (l.cond.empty() ? "" : " {" + l.cond + "}"), pre + l.name + " ", true, pre + l.name + " off"});
+            items.push_back({"● " + l.name, "= " + with_unit(fmt(l.value), unit_for ? unit_for("lock " + std::to_string(t) + " " + l.name) : "") + (l.cond.empty() ? "" : " {" + l.cond + "}"), pre + l.name + " ", true, pre + l.name + " off"});
+            items.back().step = [this, t, name = l.name, value = l.value, cmd = pre + l.name + " ", cond = l.cond.empty() ? "" : " {" + l.cond + "}"](int dir, int grain) -> std::string {
+                std::string v = step_value ? step_value("lock " + std::to_string(t) + " " + name, value, dir, grain) : "";
+                return v.empty() ? "" : cmd + v + cond;
+            };
+            if (std::string d = default_for ? default_for("lock " + std::to_string(t) + " " + l.name) : ""; !d.empty())
+                items.back().reset = pre + l.name + " " + d + (l.cond.empty() ? "" : " {" + l.cond + "}");
         }
     for (auto& [name, info] : choices ? choices("lock " + std::to_string(t)) : std::vector<std::pair<std::string, std::string>>{})
-        if (!active.count(name)) items.push_back({"  " + name, info, pre + name + " ", true, ""});
+        if (!active.count(name)) {
+            items.push_back({"  " + name, info, pre + name + " ", true, ""});
+            items.back().step = [this, t, name, cmd = pre + name + " "](int dir, int grain) -> std::string {
+                std::string v = step_value ? step_value("lock " + std::to_string(t) + " " + name, std::nan(""), dir, grain) : "";
+                return v.empty() ? "" : cmd + v;
+            };
+        }
+    Popup::Item ghost{"  ghost lock…", "what a ghost note (o) of this track changes", ""};
+    ghost.sub = [this, t, x, y] { ghost_menu(t, x, y); };
+    items.push_back(std::move(ghost));
     std::vector<std::pair<int, int>> hits;
     for (auto [tr, s] : selected_steps())
         if (std::string tx = step_text(tr, s); !tx.empty() && tx[0] != '.') hits.push_back({tr, s});
@@ -1201,19 +1537,101 @@ void Tui::lock_menu(int x, int y) {
         items.insert(items.begin(), std::move(rep));
     }
     open_menu("locks · step " + pos, std::move(items), "", x, y);
+    popup_.rebuild = [this, x, y] { lock_menu(x, y); };
+}
+
+// ---- automations in the song view
+
+int Tui::auto_row() const {
+    int i = song_cur_row_ - geo_.patterns;
+    return geo_.song && i >= 0 && i < (int)geo_.autos.size() ? i : -1;
+}
+
+// The scale is logarithmic for a wide range of positive values (a cutoff), as Alt+Up/Down steps them.
+double Tui::auto_frac(const AutoInfo& a, double v) const {
+    bool log = a.lo > 0 && a.hi / a.lo >= 100;
+    double f = log ? std::log(std::max(v, a.lo) / a.lo) / std::log(a.hi / a.lo) : a.hi > a.lo ? (v - a.lo) / (a.hi - a.lo) : 0;
+    return std::clamp(f, 0.0, 1.0);
+}
+
+double Tui::auto_val(const AutoInfo& a, double f) const {
+    if (a.onoff) return f >= 0.5 ? 1 : 0;
+    return a.lo > 0 && a.hi / a.lo >= 100 ? a.lo * std::pow(a.hi / a.lo, f) : a.lo + f * (a.hi - a.lo);
+}
+
+// Like the engine: held before the first point and after the last, a ramp or (step) a jump in between.
+double Tui::auto_at(const AutoInfo& a, double bar) const {
+    auto& p = a.pts;
+    if (p.empty()) return a.lo;
+    size_t i = std::upper_bound(p.begin(), p.end(), bar, [](double b, auto& x) { return b < x.bar; }) - p.begin();
+    if (i == 0) return p.front().value;
+    if (i == p.size() || a.step) return p[i - 1].value;
+    return p[i - 1].value + (p[i].value - p[i - 1].value) * (bar - p[i - 1].bar) / (p[i].bar - p[i - 1].bar);
+}
+
+// Alt+Up/Down: the point at the cursor bar (made on the curve if there is none) one step up or down.
+void Tui::auto_step(int dir, int grain) {
+    int i = auto_row();
+    if (i < 0 || song_label_ || !step_value) return;
+    auto& a = geo_.autos[i];
+    auto p = std::find_if(a.pts.begin(), a.pts.end(), [&](auto& q) { return q.bar == song_cur_bar_ + 1; });
+    std::string v = step_value("auto " + a.name, p == a.pts.end() ? auto_at(a, song_cur_bar_ + 1) : p->value, dir, grain);
+    if (!v.empty()) emit({"auto " + a.name + " set " + std::to_string(song_cur_bar_ + 1) + " " + v});
+}
+
+// Shape and clear; from the keyboard (bar > 0) also a value for the point at the cursor.
+void Tui::auto_menu(int i, int bar, int x, int y) {
+    auto& a = geo_.autos[i];
+    std::string pre = "auto " + a.name + " ";
+    std::vector<Popup::Item> items;
+    if (bar > 0) items.push_back({"set bar " + std::to_string(bar) + "…", "type the value", pre + "set " + std::to_string(bar) + " ", true});
+    items.push_back({std::string(a.step ? "  " : "● ") + "linear", "ramp from point to point", pre + "shape linear"});
+    items.push_back({std::string(a.step ? "● " : "  ") + "step", "jump at each point", pre + "shape step"});
+    items.push_back({"target…", "automate something else, the curve stays", ""});
+    items.back().sub = [this, i, x, y] { auto_target_menu(i, x, y); };
+    items.push_back({"copy…", "the same curve on another target (d)", ""});
+    items.back().sub = [this, i, x, y] { auto_target_menu(i, x, y, true); };
+    items.push_back({"clear", "remove the automation", pre + "clear"});
+    open_menu("auto " + a.name, std::move(items), "", x, y);
+}
+
+// The same curve on another target: `auto <target> to <target>`, or as a copy `auto <target> copy <target>`.
+void Tui::auto_target_menu(int i, int x, int y, bool copy) {
+    std::vector<Popup::Item> items;
+    for (auto& [name, info] : choices ? choices("automation") : std::vector<std::pair<std::string, std::string>>{})
+        items.push_back({name, info, "auto " + geo_.autos[i].name + (copy ? " copy " : " to ") + name});
+    open_menu((copy ? "copy " : "move ") + geo_.autos[i].name + " to", std::move(items), "", x, y);
+}
+
+// What to automate: the targets without one, `auto <target> add`.
+void Tui::auto_add_menu(int x, int y) {
+    std::vector<Popup::Item> items;
+    for (auto& [name, info] : choices ? choices("automation") : std::vector<std::pair<std::string, std::string>>{})
+        items.push_back({name, info, "auto " + name + " add"});
+    open_menu("automate", std::move(items), "", x, y);
 }
 
 // The area below the grid while the console is folded: what the cursor cell is and what its keys do. For a step
 // every symbol of its text is explained.
 std::vector<std::string> Tui::info_lines() const {
     int t = row_track(cur_.row);
+    if (geo_.song && song_cur_row_ >= geo_.patterns) {
+        int i = auto_row();
+        if (i < 0) return {"+ automation", "Enter: choose what to automate"};
+        auto& a = geo_.autos[i];
+        if (song_label_) return {"automation " + a.name, "Enter: change the target (the curve stays) · Right: back to the bars"};
+        auto p = std::find_if(a.pts.begin(), a.pts.end(), [&](auto& q) { return q.bar == song_cur_bar_ + 1; });
+        return {"automation " + a.name + " · bar " + std::to_string(song_cur_bar_ + 1) + (p == a.pts.end() ? ": " + fmt(auto_at(a, song_cur_bar_ + 1), 3) : ": point " + fmt(p->value, 3)),
+                "x: point here · ./Del: remove it · Alt+Up/Down: change it · d: copy to another target · Enter: menu (type a value, shape, clear)",
+                "mouse: click or drag in the curve sets and moves points (quarter bars), right click removes · plays in the song view only"};
+    }
     if (geo_.song) {
         int row = std::clamp(song_cur_row_, 0, std::max(0, geo_.patterns - 1));
         int a = std::min(song_cur_bar_, song_anchor_), b = std::max(song_cur_bar_, song_anchor_);
         int at = song_cur_bar_ < (int)geo_.song_bars.size() ? geo_.song_bars[song_cur_bar_] : -1;
         return {"bar " + std::to_string(a + 1) + (b > a ? "-" + std::to_string(b + 1) : "") + " · row " + geo_.patterns_info[row].first,
                 at >= 0 && at < geo_.patterns ? "plays pattern " + geo_.patterns_info[at].first : "empty: nothing plays here",
-                "Space: set this pattern / clear · Del: clear · Ctrl+arrows: select bars"};
+                "x: set this pattern · ./Del: clear · Ctrl+arrows: select bars"};
     }
     if ((cur_.kind == Cur::NAME || cur_.kind == Cur::STEP) && t <= 0) return {};  // no tracks yet
     std::string n = t > 0 ? geo_.info[t - 1].name : "master";
@@ -1224,13 +1642,13 @@ std::vector<std::string> Tui::info_lines() const {
     case Cur::NAME: {
         auto& i = geo_.info[t - 1];
         return {"track " + std::to_string(t) + " " + n + " · " + i.kind + (i.kind == "sample" ? " " + i.sample : "") + (i.mute ? " · muted" : ""),
-                "Enter: choose the " + std::string(i.kind == "sample" ? "sample" : i.kind == "synth" ? "instrument" : "MIDI channel") + " · Space: mute"};
+                "Enter: choose the " + std::string(i.kind == "sample" ? "sample" : i.kind == "synth" ? "instrument" : "MIDI channel") + " · m: mute · s: solo"};
     }
     case Cur::GAIN: return {n + " gain " + fmt(t > 0 ? geo_.info[t - 1].gain_db : geo_.master_db, 1) + " dB", "Enter: type a value"};
     case Cur::FX: {
         auto& chain = t > 0 ? geo_.info[t - 1].fx : geo_.master_fx;
         if (cur_.idx >= (int)chain.size()) return {n + ": add an effect", "Enter: choose one"};
-        return {n + " effect " + chain[cur_.idx].first + (chain[cur_.idx].second ? " (bypassed)" : ""), "Enter: menu (bypass, remove, replace) · Space: bypass · Del: remove"};
+        return {n + " effect " + chain[cur_.idx].first + (chain[cur_.idx].second ? " (bypassed)" : ""), "Enter: menu (bypass, remove, replace) · m: bypass · s: solo · Alt+Left/Right: move · Del: remove"};
     }
     case Cur::LFO: {
         auto& l = geo_.lfos[cur_.row - geo_.order.size() - 1];
@@ -1282,7 +1700,7 @@ void Tui::draw_popup(int W, int H, std::string& out) {
     Row fl{p.w};
     fl.add("│", "2").add(" ");
     if (p.filter.empty()) fill(fl, "type to filter", "2", inner - 2);
-    else fill(fl, "› " + p.filter, "", inner - 2);
+    else fill(fl, (p.typing_value ? "= " : "› ") + p.filter, "", inner - 2);
     fl.add(" ").add("│", "2");
     put(1, fl);
     for (int i = 0; i < p.rows; i++) {
@@ -1310,23 +1728,514 @@ void Tui::draw_popup(int W, int H, std::string& out) {
     put(2 + p.rows, bot);
 }
 
+// ---------------------------------------------------------------- envelope editor
+
+namespace {
+
+// Braille dots: 2 x 4 per cell.
+struct Canvas {
+    int w, h;  // cells
+    std::vector<unsigned char> bits;
+    Canvas(int w_, int h_) : w(w_), h(h_), bits((size_t)w_ * h_, 0) {}
+    void dot(int x, int y) {
+        if (x < 0 || y < 0 || x >= 2 * w || y >= 4 * h) return;
+        static const unsigned char b[2][4] = {{0x01, 0x02, 0x04, 0x40}, {0x08, 0x10, 0x20, 0x80}};
+        bits[(size_t)(y / 4) * w + x / 2] |= b[x % 2][y % 4];
+    }
+    void line(int x, int y0, int y1) {  // vertical, in either direction
+        for (int y = std::min(y0, y1); y <= std::max(y0, y1); y++) dot(x, y);
+    }
+    unsigned char at(int cx, int cy) const { return bits[(size_t)cy * w + cx]; }
+};
+
+std::string braille(unsigned char bits) {
+    unsigned cp = 0x2800 + bits;
+    return std::string{(char)(0xE0 | (cp >> 12)), (char)(0x80 | ((cp >> 6) & 0x3F)), (char)(0x80 | (cp & 0x3F))};
+}
+
+}  // namespace
+
+void Tui::open_envelope(int track) {
+    env_ = {};
+    env_.open = true;
+    env_.track = track;
+    popup_.open = false;
+    menu_stack_.clear();
+}
+
+// One change = one line: the values the dragged dot moves.
+void Tui::env_emit(const Envelope& e, int handle) {
+    std::string pre = env_cmd();
+    const Envelope& was = env_of(geo_.info[env_.track - 1]);
+    std::vector<std::string> cmds;
+    auto ms = [](float v) { return std::round(v); };
+    auto hundredth = [](float v) { return std::round(v * 100) / 100; };
+    if (handle == 0 && ms(e.attack) != was.attack) cmds.push_back(pre + "attack " + fmt(ms(e.attack)));
+    if (handle == 1 && ms(e.decay) != was.decay) cmds.push_back(pre + "decay " + fmt(ms(e.decay)));
+    if (handle >= 1 && hundredth(e.sustain) != hundredth(was.sustain)) cmds.push_back(pre + "sustain " + fmt(hundredth(e.sustain)));
+    if (handle == 2 && ms(e.release) != was.release) cmds.push_back(pre + "release " + fmt(ms(e.release)));
+    const char* stage[3] = {"attack", "decay", "release"};
+    float now[3] = {e.attack_t, e.decay_t, e.release_t}, old[3] = {was.attack_t, was.decay_t, was.release_t};
+    if (hundredth(now[handle]) != old[handle]) cmds.push_back(pre + "tension " + stage[handle] + " " + fmt(hundredth(now[handle])));
+    emit(cmds);
+}
+
+// Left/Right (Tab) select a value, Up/Down change it (Shift round steps, Ctrl fine ones), with Alt its tension (not the sustain's),
+// f switches between the amplitude envelope and the voice filter, whose settings are selected after the envelope's values.
+// Esc and Enter close.
+void Tui::env_key(const std::string& seq) {
+    char d = 0, mod = '1';
+    if (seq.size() == 3 && seq.starts_with("\x1b[")) d = seq[2];
+    else if (seq.size() == 6 && seq.starts_with("\x1b[1;")) d = seq[5], mod = seq[4];
+    if (d < 'A' || d > 'D') return;
+    bool shift = (mod - '1') & 1, alt = (mod - '1') & 2, ctrl = (mod - '1') & 4;
+    int grain = ctrl ? FINE : shift ? COARSE : NORMAL, count = env_.page ? 8 : 4;
+    if ((d == 'C' || d == 'D') && !alt) {
+        env_.sel = (env_.sel + (d == 'C' ? 1 : count - 1)) % count;
+        return;
+    }
+    if (env_.track < 1 || env_.track > (int)geo_.info.size()) return;
+    auto& info = geo_.info[env_.track - 1];
+    const Envelope& was = env_of(info);
+    Envelope e = was;
+    int dir = d == 'A' || d == 'C' ? 1 : -1;
+    std::string pre = env_cmd();
+    if (env_.sel >= 4) {  // the filter's settings
+        const VoiceFilter& f = info.vcf;
+        if (env_.sel == 4) {
+            static const std::vector<std::string> types = {"off", "lp", "hp", "bp"};
+            int to = std::clamp((int)(std::find(types.begin(), types.end(), f.type) - types.begin()) + dir, 0, 3);
+            if (types[to] != f.type) emit({pre + "type " + types[to]});
+        } else if (env_.sel == 5) {
+            double to = std::clamp(grain > 0 ? snap_ratio(f.cutoff, dir) : f.cutoff * std::pow(2.0, dir / (grain < 0 ? 48.0 : 12.0)), 20.0, 20000.0);
+            if (std::round(to * 10) / 10 != f.cutoff) emit({pre + "cutoff " + fmt(to, 1)});
+        } else if (env_.sel == 6) {
+            float to = std::clamp((float)std::round((grain > 0 ? snap_step(f.res, 0.25, dir) : f.res + dir * (grain < 0 ? 0.01f : 0.05f)) * 100) / 100, 0.0f, 1.0f);
+            if (to != f.res) emit({pre + "res " + fmt(to)});
+        } else {
+            float to = std::clamp((float)std::round((grain > 0 ? snap_step(f.amount, 1, dir) : f.amount + dir * (grain < 0 ? 0.01f : 0.1f)) * 100) / 100, -8.0f, 8.0f);
+            if (to != f.amount) emit({pre + "amount " + fmt(to)});
+        }
+        return;
+    }
+    if (alt && (d == 'C' || d == 'D')) {  // Alt+Left/Right moves the dot of the selected value sideways
+        if (env_.sel == 2) return;
+        float* v[4] = {&e.attack, &e.decay, nullptr, &e.release};
+        float& x = *v[env_.sel];
+        int to = env_.sel == 3 ? -dir : dir;  // the release dot sits at the end of it
+        x = std::clamp(grain > 0 ? (float)snap_step(x, 50, to) : x + to * (grain < 0 ? 1.0f : 5.0f), 0.0f, 10000.0f);
+        if (x != (&was.attack)[env_.sel]) emit({pre + (env_.sel == 0 ? "attack " : env_.sel == 1 ? "decay " : "release ") + fmt(x)});
+        return;
+    }
+    if (alt) {  // the tension of the selected stage
+        if (env_.sel == 2) return;
+        const char* stage[4] = {"attack", "decay", "", "release"};
+        float* t[4] = {&e.attack_t, &e.decay_t, nullptr, &e.release_t};
+        float to = std::clamp((float)std::round((grain > 0 ? snap_step(*t[env_.sel], 0.5, dir) : *t[env_.sel] + dir * (grain < 0 ? 0.01f : 0.1f)) * 100) / 100, -1.0f, 1.0f);
+        if (to != *t[env_.sel]) emit({pre + "tension " + stage[env_.sel] + " " + fmt(to)});
+        return;
+    }
+    float* v[4] = {&e.attack, &e.decay, &e.sustain, &e.release};
+    float& x = *v[env_.sel];
+    if (env_.sel == 2) x = std::clamp((float)std::round((grain > 0 ? snap_step(x, 0.25, dir) : x + dir * (grain < 0 ? 0.01f : 0.05f)) * 100) / 100, 0.0f, 1.0f);
+    else x = std::clamp(grain > 0 ? (float)snap_step(x, 50, dir) : x + dir * (grain < 0 ? 1.0f : 5.0f), 0.0f, 10000.0f);
+    if (x == (&was.attack)[env_.sel]) return;
+    static const char* names[4] = {"attack ", "decay ", "sustain ", "release "};
+    emit({pre + names[env_.sel] + fmt(x)});
+}
+
+// The three dots of the curve: the end of the attack, of the decay (the sustain level) and the start of the release.
+void Tui::env_mouse(int b, int x, int y, bool release) {
+    if (env_.track < 1 || env_.track > (int)geo_.info.size()) return env_.open = false, void();
+    if (b & 64) return;
+    auto time_at = [&] { return std::clamp((x - env_.cx + 0.5) / env_.cw, 0.0, 1.0) * env_.total_ms; };
+    auto level_at = [&] { return (float)std::clamp(1 - (y - env_.cy + 0.5) / env_.ch, 0.0, 1.0); };
+    if (release) {
+        if (env_.drag) env_.drag = false, env_emit(env_.live, env_.handle);
+        return;
+    }
+    if (!env_.drag && !(b & 32)) {
+        Envelope e = env_of(geo_.info[env_.track - 1]);
+        if (y < env_.cy || y >= env_.cy + env_.ch || x < env_.cx || x >= env_.cx + env_.cw) return;  // (a click outside does nothing)
+        double T = env_.total_ms;
+        double px[3] = {e.attack, e.attack + e.decay, T - e.release}, py[3] = {1, e.sustain, e.sustain};
+        double best = 1e18;
+        for (int i = 0; i < 3; i++) {
+            double dx = (x - env_.cx + 0.5) / env_.cw - px[i] / T, dy = ((y - env_.cy + 0.5) / env_.ch - (1 - py[i])) * 0.5;
+            if (dx * dx + dy * dy < best) best = dx * dx + dy * dy, env_.handle = i;
+        }
+        env_.drag = true;
+        env_.alt = false;
+        env_.live = e;
+        env_.sel = env_.handle == 0 ? 0 : env_.handle == 1 ? 1 : 3;
+    }
+    if (!env_.drag) return;
+    Envelope& e = env_.live;
+    float* tension = env_.handle == 0 ? &e.attack_t : env_.handle == 1 ? &e.decay_t : &e.release_t;
+    if (b & 8) {  // Alt: dragging up bends the stage one way, down the other
+        if (!env_.alt) env_.alt = true, env_.alt_y = y, env_.alt_t = *tension;
+        *tension = std::clamp(std::round((env_.alt_t + (env_.alt_y - y) * 0.15f) * 100) / 100, -1.0f, 1.0f);
+        return;
+    }
+    env_.alt = false;
+    double t = time_at();
+    if (env_.handle == 0) e.attack = (float)std::min(t, 10000.0);
+    else if (env_.handle == 1) e.decay = (float)std::clamp(t - e.attack, 0.0, 10000.0), e.sustain = level_at();
+    else e.release = (float)std::clamp(env_.total_ms - t, 0.0, 10000.0), e.sustain = level_at();
+}
+
+void Tui::draw_envelope(int W, int H, const Runtime& rt, std::string& out) {
+    if (env_.track < 1 || env_.track > (int)geo_.info.size()) return env_.open = false, void();
+    auto& info = geo_.info[env_.track - 1];
+    Envelope e = env_.drag ? env_.live : env_of(info);
+    auto smp = rt.sample(info.sample);
+    float sr = rt.engine.sr;
+    double T = smp && !smp->L.empty() ? smp->L.size() * 1000.0 / sr : 1000;
+    env_.total_ms = T;
+
+    int bw = std::min(W, 74), bh = std::min(H, 19);
+    int cw = bw - 4, wh = bh >= 19 ? 4 : 2, ch = std::max(2, bh - 7 - wh);
+    int x0 = (W - bw) / 2, y0 = std::max(0, (H - bh) / 2);
+    env_.cx = x0 + 2, env_.cy = y0 + 1, env_.cw = cw, env_.ch = ch;
+
+    // the curve: its function, so that overlapping stages look right
+    Canvas curve(cw, ch);
+    int last = -1;
+    for (int x = 0; x < 2 * cw; x++) {
+        double t = (double)x / (2 * cw - 1) * T;
+        int y = (int)std::lround((1 - e.level(t, T - t)) * (4 * ch - 1));
+        curve.line(x, last < 0 ? y : last, y);
+        last = y;
+    }
+    // the waveform before (dim) and after (bright) the envelope, mirrored around the middle
+    Canvas before(cw, wh), after(cw, wh);
+    if (smp && !smp->L.empty()) {
+        size_t n = smp->L.size();
+        std::vector<float> pb(2 * cw, 0), pa(2 * cw, 0);
+        float top = 1e-6f;
+        for (size_t i = 0; i < n; i++) {
+            size_t x = std::min<size_t>(i * 2 * cw / n, 2 * cw - 1);
+            float v = std::max(std::fabs(smp->L[i]), std::fabs(smp->R[i]));
+            double t = i * 1000.0 / sr;
+            pb[x] = std::max(pb[x], v);
+            pa[x] = std::max(pa[x], v * (e.bypass ? 1.f : e.level(t, T - t)));
+            top = std::max(top, v);
+        }
+        int mid = 2 * wh;
+        for (int x = 0; x < 2 * cw; x++) {
+            int hb = (int)std::lround(pb[x] / top * (mid - 1)), ha = (int)std::lround(pa[x] / top * (mid - 1));
+            before.line(x, mid - hb - 1, mid + hb);
+            after.line(x, mid - ha - 1, mid + ha);
+        }
+    }
+    // the dots on the curve, as cells
+    double px[3] = {e.attack, e.attack + e.decay, T - e.release}, py[3] = {1, e.sustain, e.sustain};
+    int hx[3], hy[3];
+    for (int i = 0; i < 3; i++) {
+        hx[i] = std::clamp((int)std::lround(std::clamp(px[i] / T, 0.0, 1.0) * (cw - 1)), 0, cw - 1);
+        hy[i] = std::clamp((int)std::lround((1 - py[i]) * (ch - 1)), 0, ch - 1);
+    }
+
+    auto at = [&](int row, const std::string& s) { out += "\x1b[" + std::to_string(y0 + row + 1) + ";" + std::to_string(x0 + 1) + "H" + s; };
+    auto pad = [&](std::string text, int width) { return text + std::string(std::max(0, width - u8len(text)), ' '); };
+    auto sgr = [](const char* c, const std::string& t) { return std::string("\x1b[") + c + "m" + t + "\x1b[0m"; };
+    std::string title = " " + info.name + (env_.page ? " · filter envelope" : " · envelope") + (e.bypass ? " (bypassed) " : " ");
+    at(0, sgr("2", "╭") + sgr("1", title) + sgr("2", repeat("─", std::max(0, bw - 2 - u8len(title))) + "╮"));
+    int row = 1;
+    for (int cy = 0; cy < ch; cy++, row++) {
+        std::string line;
+        for (int cx = 0; cx < cw; cx++) {
+            int dot = -1;
+            for (int i = 0; i < 3; i++)
+                if (hx[i] == cx && hy[i] == cy) dot = i;
+            int sel = env_.sel == 0 ? 0 : env_.sel == 1 ? 1 : env_.sel == 2 ? -1 : 2;
+            if (dot >= 0) line += sgr(dot == sel || (env_.sel == 2 && dot > 0) ? "1;7;33" : "1;33", "●");
+            else line += curve.at(cx, cy) ? sgr(e.bypass ? "2" : env_.page ? "35" : "36", braille(curve.at(cx, cy))) : " ";
+        }
+        at(row, sgr("2", "│") + " " + line + " " + sgr("2", "│"));
+    }
+    std::string total = fmt(std::round(T)) + " ms";
+    at(row++, sgr("2", "│ 0" + std::string(std::max(0, cw - 1 - u8len(total)), ' ') + total + " │"));
+    for (int cy = 0; cy < wh; cy++, row++) {
+        if (env_.page) {  // the filter's settings instead of the waveform
+            const VoiceFilter& f = info.vcf;
+            std::string line;
+            int used = 0;
+            auto cell = [&](int sel, const std::string& text) {
+                std::string c = u8cut(text, std::max(1, cw - used));
+                line += sgr(env_.sel == sel ? "7" : "", c) + "  ";
+                used += u8len(c) + 2;
+            };
+            if (cy == 0) {
+                cell(4, "type " + f.type);
+                cell(5, "cutoff " + fmt(f.cutoff) + " Hz");
+                cell(6, "res " + fmt(f.res));
+                cell(7, "amount " + std::string(f.amount > 0 ? "+" : "") + fmt(f.amount) + " oct");
+            } else if (cy == 1) {
+                std::string hint = f.type == "off" ? "the filter is off: select type and press ↑ to turn it on" :
+                                   "level 0 of the envelope: " + fmt(f.cutoff) + " Hz · level 1: " + fmt(std::clamp(f.cutoff * std::pow(2.0f, f.amount), 20.0f, 20000.0f)) + " Hz";
+                line = sgr("2", u8cut(hint, cw));
+                used = std::min(cw, u8len(hint));
+            }
+            at(row, sgr("2", "│") + " " + line + std::string(std::max(0, cw - used), ' ') + " " + sgr("2", "│"));
+            continue;
+        }
+        std::string line;
+        for (int cx = 0; cx < cw; cx++) {
+            if (after.at(cx, cy)) line += sgr("32", braille(after.at(cx, cy)));
+            else if (before.at(cx, cy)) line += sgr("2", braille(before.at(cx, cy)));
+            else line += " ";
+        }
+        at(row, sgr("2", "│") + " " + line + " " + sgr("2", "│"));
+    }
+    const char* names[4] = {"attack", "decay", "sustain", "release"};
+    float v[4] = {e.attack, e.decay, e.sustain, e.release}, tn[4] = {e.attack_t, e.decay_t, 0, e.release_t};
+    int colw = cw / 4;
+    std::string vals, bends;
+    for (int i = 0; i < 4; i++) {  // the values, and the bend of each stage below
+        std::string t = std::string(names[i]) + " " + (i == 2 ? fmt(std::round(v[i] * 100) / 100) : fmt(std::round(v[i])) + " ms");
+        std::string bend = tn[i] != 0 ? "bend " + fmt(tn[i]) : "";
+        vals += sgr(i == env_.sel ? "7" : "", u8cut(t, colw - 1)) + std::string(std::max(0, colw - std::min(colw - 1, u8len(t))), ' ');
+        bends += sgr("2", u8cut(bend, colw - 1)) + std::string(std::max(0, colw - std::min(colw - 1, u8len(bend))), ' ');
+    }
+    int used = colw * 4;
+    at(row++, sgr("2", "│") + " " + vals + std::string(std::max(0, cw - used), ' ') + " " + sgr("2", "│"));
+    at(row++, sgr("2", "│") + " " + bends + std::string(std::max(0, cw - used), ' ') + " " + sgr("2", "│"));
+    std::string hint = std::string(" ←→ select · ↑↓ change · Alt+←→ move · Alt+↑↓ bend · b bypass · f ") + (env_.page ? "amplitude " : "filter ");
+    at(row++, sgr("2", "│" + pad(u8cut(hint, bw - 2), bw - 2) + "│"));
+    at(row, sgr("2", "╰" + repeat("─", bw - 2) + "╯"));
+}
+
+void Tui::open_grid(int track, int pos, int x, int y) {
+    grid_ = {};
+    grid_.x = x, grid_.y = y;
+    grid_.open = true;
+    grid_.track = track;
+    grid_.pos = pos;
+    popup_.open = false;
+    menu_stack_.clear();
+    grid_load();
+}
+
+// The cells as the daemon has them now: a row per group, in order of appearance. A name that several groups have
+// (route, mix, rate ...) stands in the same column in each of them, at the end of the row; the group's own params
+// come first. Names that never share a group (rate, freq, amount) share a column too. The selection stays where it was.
+void Tui::grid_load() {
+    Grid g = fx_grid ? fx_grid(grid_owner(), std::to_string(grid_.pos)) : Grid{};
+    grid_.title = g.title;
+    grid_.cells = std::move(g.cells);
+    grid_.active = std::move(g.active);
+    grid_.groups.clear();
+    std::vector<std::string> groups;
+    for (int i = 0; i < (int)grid_.cells.size(); i++) {
+        size_t k = std::find(groups.begin(), groups.end(), grid_.cells[i].group) - groups.begin();
+        if (k == groups.size()) groups.push_back(grid_.cells[i].group), grid_.groups.emplace_back();
+        grid_.groups[k].push_back(i);
+    }
+    if (grid_.groups.empty()) return grid_.open = false, void();
+    auto name = [&](int i) { return cell_name(grid_.cells[i].id, grid_.cells[i].group); };
+    std::map<std::string, int> count;  // name -> number of groups that have it
+    std::vector<std::set<std::string>> has;
+    for (auto& cells : grid_.groups) {
+        has.emplace_back();
+        for (int i : cells) count[name(i)]++, has.back().insert(name(i));
+    }
+    // the shared names, those of the most groups first, in the order of the group that has most of them
+    std::vector<std::string> shared;
+    int best = 0, most = -1;
+    for (int k = 0; k < (int)grid_.groups.size(); k++) {
+        int n = (int)std::count_if(has[k].begin(), has[k].end(), [&](const std::string& x) { return count[x] > 1; });
+        if (n > most) best = k, most = n;
+    }
+    for (auto* cells : {&grid_.groups[best]})
+        for (int i : *cells)
+            if (count[name(i)] > 1) shared.push_back(name(i));
+    for (auto& cells : grid_.groups)
+        for (int i : cells)
+            if (count[name(i)] > 1 && std::find(shared.begin(), shared.end(), name(i)) == shared.end()) shared.push_back(name(i));
+    std::stable_sort(shared.begin(), shared.end(), [&](const std::string& a, const std::string& b) { return count[a] > count[b]; });
+    // names that are never in one group together may share a column
+    std::map<std::string, int> color;
+    std::vector<int> first_count;  // by color: how many groups the first name in it has
+    for (auto& n : shared) {
+        int c = 0;
+        for (;; c++) {
+            bool clash = false;
+            for (auto& [other, oc] : color)
+                if (oc == c && std::any_of(has.begin(), has.end(), [&](auto& h) { return h.count(n) && h.count(other); })) clash = true;
+            if (!clash) break;
+        }
+        color[n] = c;
+        if (c == (int)first_count.size()) first_count.push_back(count[n]);
+    }
+    int K = (int)first_count.size();
+    std::vector<int> order(K), rank(K);  // the columns at the end: those of fewer groups first
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return first_count[a] < first_count[b]; });
+    for (int r = 0; r < K; r++) rank[order[r]] = r;
+    int cols = 1;
+    for (auto& cells : grid_.groups) {
+        int own = (int)std::count_if(cells.begin(), cells.end(), [&](int i) { return !color.count(name(i)); });
+        cols = std::max(cols, own + K);
+    }
+    grid_.cols = cols;
+    grid_.slot.assign(grid_.cells.size(), 0);
+    for (auto& cells : grid_.groups) {
+        std::vector<int> own, mine;
+        for (int i : cells) (color.count(name(i)) ? mine : own).push_back(i);
+        for (int k = 0; k < (int)own.size(); k++) grid_.slot[own[k]] = k;
+        for (int i : mine) grid_.slot[i] = cols - K + rank[color[name(i)]];
+        std::sort(mine.begin(), mine.end(), [&](int a, int b) { return grid_.slot[a] < grid_.slot[b]; });
+        cells = own;
+        cells.insert(cells.end(), mine.begin(), mine.end());
+    }
+    grid_.group = std::clamp(grid_.group, 0, (int)grid_.groups.size() - 1);
+    grid_.idx = std::clamp(grid_.idx, 0, (int)grid_.groups[grid_.group].size() - 1);
+}
+
+std::string Tui::grid_cmd() const {
+    return (grid_.track < 0 ? "master fx " : "track " + std::to_string(grid_.track) + " fx ") + std::to_string(grid_.pos) + " " +
+           grid_.cells[grid_.groups[grid_.group][grid_.idx]].id + " ";
+}
+
+// Alt+Up/Down: the next value of the selected param (as in the menus).
+void Tui::grid_step(int dir, int grain) {
+    std::string v = step_value ? step_value("fx " + grid_owner() + " " + std::to_string(grid_.pos) + " " + grid_.cells[grid_.groups[grid_.group][grid_.idx]].id, std::nan(""), dir, grain) : "";
+    if (!v.empty()) done_.push_back(grid_cmd() + v);
+}
+
+// Left/Right select a param in the group (empty places are skipped), Up/Down the next one in the same column; Alt+Up/Down change the value (Shift round steps, Ctrl+Alt fine ones).
+// Enter types a value in the cell (Enter sets it, Esc cancels), Backspace or 0 resets it, m bypasses the effect, s solos it, l opens its list (menu), Esc closes.
+void Tui::grid_key(const std::string& seq) {
+    char d = 0, mod = '1';
+    if (seq.size() == 3 && seq.starts_with("\x1b[")) d = seq[2];
+    else if (seq.size() == 6 && seq.starts_with("\x1b[1;")) d = seq[5], mod = seq[4];
+    if (d < 'A' || d > 'D' || grid_.groups.empty() || grid_.editing) return;
+    int dir = d == 'A' || d == 'C' ? 1 : -1;
+    if (mod >= '3' && (d == 'A' || d == 'B')) return grid_step(dir, mod >= '7' ? FINE : mod == '4' ? COARSE : NORMAL);
+    int n = (int)grid_.groups.size();
+    if (d == 'C' || d == 'D') grid_.idx = std::clamp(grid_.idx + dir, 0, (int)grid_.groups[grid_.group].size() - 1);
+    else {  // the same column in the next group that has a cell there (groups without one are skipped)
+        int col = grid_.slot[grid_.groups[grid_.group][grid_.idx]];
+        for (int g = grid_.group - dir; g >= 0 && g < n; g -= dir) {
+            auto& cells = grid_.groups[g];
+            auto at = std::find_if(cells.begin(), cells.end(), [&](int i) { return grid_.slot[i] == col; });
+            if (at != cells.end()) {
+                grid_.group = g, grid_.idx = (int)(at - cells.begin());
+                break;
+            }
+        }
+    }
+}
+
+// A click selects a param; a click outside the grid closes it. Hovering shows the full name; the wheel is neutral.
+void Tui::grid_mouse(int b, int x, int y, bool release) {
+    if (grid_.groups.empty() || (b & 64)) return;  // (the wheel does nothing here)
+    if (!(b & 32) && !release) grid_.editing = false;  // a click ends the typing
+    if (b & 32) {  // moving: the cell under the mouse shows its full name
+        grid_.hover_group = grid_.hover_idx = -1;
+        for (auto& h : grid_.hits)
+            if (y == h.y && x >= h.x0 && x < h.x1) grid_.hover_group = h.group, grid_.hover_idx = h.idx;
+        return;
+    }
+    if (release) return;
+    for (auto& h : grid_.hits)
+        if (y == h.y && x >= h.x0 && x < h.x1) {
+            grid_.group = h.group, grid_.idx = h.idx;
+            return;
+        }
+    if (!(b & 64)) grid_.open = false;
+}
+
+void Tui::draw_grid(int W, int H, std::string& out) {
+    grid_load();
+    if (!grid_.open) return;
+    constexpr int LABEL = 9, MIN_CELL = 9, MAX_CELL = 15;
+    int per = std::max(1, std::min((W - LABEL - 2) / MIN_CELL, 12));  // cells in a line
+    bool aligned = grid_.cols <= per;  // all in the columns of their names; else the cells just wrap
+    int ncols = aligned ? grid_.cols : per, CELL = std::min(MAX_CELL, (W - LABEL - 2) / ncols);
+    auto line_of = [&](int k) { return aligned ? 0 : k / per; };
+    auto col_of = [&](int k, int slot) { return aligned ? slot : k % per; };
+    int lines = 0;
+    for (auto& cells : grid_.groups) lines += aligned ? 1 : ((int)cells.size() + per - 1) / per;
+    int head = grid_.title.empty() ? 0 : 1;
+    int bw = std::min(W, LABEL + 2 + ncols * CELL), bh = std::min(H, lines + head + 4);
+    int x0 = (W - bw) / 2, y0 = std::max(0, (H - bh) / 2);
+    auto at = [&](int row, const std::string& s) { out += "\x1b[" + std::to_string(y0 + row + 1) + ";" + std::to_string(x0 + 1) + "H" + s; };
+    auto pad = [&](std::string text, int width) { return text + std::string(std::max(0, width - u8len(text)), ' '); };
+    auto sgr = [](const char* c, const std::string& t) { return std::string("\x1b[") + c + "m" + t + "\x1b[0m"; };
+    std::string name = grid_.track < 0 ? "master" : (grid_.track <= (int)geo_.info.size() ? geo_.info[grid_.track - 1].name : "?");
+    std::string title = " " + name + " · fx " + std::to_string(grid_.pos) + " ";
+    at(0, sgr("2", "╭") + sgr("1", title) + sgr("2", repeat("─", std::max(0, bw - 2 - u8len(title))) + "╮"));
+    grid_.hits.clear();
+    int row = 1;
+    if (head) at(row++, sgr("2", "│") + " " + sgr("1;36", pad(u8cut(grid_.title, bw - 4), bw - 3)) + sgr("2", "│"));
+    for (int g = 0; g < (int)grid_.groups.size() && row < bh - 3; g++) {
+        auto& cells = grid_.groups[g];
+        int nlines = aligned ? 1 : ((int)cells.size() + per - 1) / per;
+        for (int ln = 0; ln < nlines && row < bh - 3; ln++, row++) {
+            bool on = ln == 0 && grid_.active.count(grid_.cells[cells[0]].group);  // (a dot: this group sounds)
+            std::string line = sgr("2", "│") + (on ? sgr("1;32", "●") : " ") + sgr("1;33", pad(ln == 0 ? grid_.cells[cells[0]].group : "", LABEL - 1));
+            int col = 0;
+            for (int k = 0; k < (int)cells.size(); k++) {
+                auto& c = grid_.cells[cells[k]];
+                if (line_of(k) != ln) continue;
+                int at_col = col_of(k, grid_.slot[cells[k]]);
+                line += std::string(std::max(0, at_col - col) * CELL, ' ');
+                col = at_col + 1;
+                int cx = x0 + LABEL + 1 + at_col * CELL, room = CELL - 1;
+                bool sel = g == grid_.group && k == grid_.idx;
+                std::string val = u8cut(c.value, room - 3);
+                if (sel && grid_.editing) {  // the typed value, with a caret; the end of it if it is too long
+                    std::string typed = grid_.input;
+                    while (u8len(typed) > room - 3) {
+                        size_t n = 1;
+                        while (n < typed.size() && (typed[n] & 0xC0) == 0x80) n++;
+                        typed.erase(0, n);
+                    }
+                    val = typed + "▏";
+                }
+                std::string id = u8cut(cell_name(c.id, c.group), std::min(7, room - u8len(val) - 1));  // (the value comes first)
+                std::string gap(std::max(0, room - u8len(id) - 1 - u8len(val)), ' ');
+                line += (sel ? sgr("7", id + " " + val + gap) : sgr("2", id) + " " + sgr("1", val) + gap) + " ";
+                grid_.hits.push_back({cx, cx + CELL - 1, y0 + row, g, k});
+            }
+            line += std::string(std::max(0, bw - 1 - (LABEL + 1 + col * CELL)), ' ') + sgr("2", "│");
+            at(row, line);
+        }
+    }
+    for (; row < bh - 3; row++) at(row, sgr("2", "│" + std::string(bw - 2, ' ') + "│"));
+    bool hover = grid_.hover_group >= 0 && grid_.hover_group < (int)grid_.groups.size() && grid_.hover_idx < (int)grid_.groups[grid_.hover_group].size();
+    auto& shown = grid_.cells[grid_.groups[hover ? grid_.hover_group : grid_.group][hover ? grid_.hover_idx : grid_.idx]];
+    std::string info = grid_.editing ? grid_cmd() + grid_.input + "▏" : shown.info;  // (typing: the command it makes)
+    at(row++, sgr("2", "│") + " " + sgr(hover || grid_.editing ? "1" : "", pad(u8cut(info, bw - 4), bw - 3)) + sgr("2", "│"));
+    at(row++, sgr("2", "│" + pad(u8cut(" ←→ param · ↑↓ group · Alt+↑↓ change · Enter type · 0 reset · m bypass · s solo · l list · Esc", bw - 2), bw - 2) + "│"));
+    at(row, sgr("2", "╰" + repeat("─", bw - 2) + "╯"));
+}
+
 // The song: one row per pattern, one 4-column cell per bar, a time scale and the loop markers above.
 void Tui::song_body(const Model& m, const Runtime& rt, int W, int H, int step, std::vector<std::string>& lines) {
     constexpr int LEFT = 18, CW = 4;
     int visible = std::max(1, (W - LEFT) / CW);
-    int rows = std::clamp(H - 4 - (console_ ? 4 + log_rows_ : 2 + info_rows_), 1, (int)m.patterns.size());
-    song_cur_row_ = std::clamp(song_cur_row_, 0, (int)m.patterns.size() - 1);
+    // Below the patterns: AUTO_H rows for each automation and one for "+ automation"; the patterns keep what is left.
+    int avail = H - 4 - (cons_ ? 4 + slide_rows_ : 2 + info_rows_), np = (int)m.patterns.size(), na = (int)m.autos.size();
+    int area = std::min(na ? AUTO_H * na + 1 : 1, std::max(4, avail - np));
+    int rows = std::clamp(avail - area, 1, np), vis_a = na ? std::max(1, (area - 1) / AUTO_H) : 0;
+    song_cur_row_ = std::clamp(song_cur_row_, 0, np + na);  // behind the patterns: the automations, then the "+"
+    if (song_cur_row_ < np || song_cur_row_ >= np + na) song_label_ = false;
     song_cur_bar_ = std::clamp(song_cur_bar_, 0, MAX_SONG_BARS - 1);
     song_anchor_ = std::clamp(song_anchor_, 0, MAX_SONG_BARS - 1);
     if (song_follow_) {  // scroll to the cursor after it moved
         song_bar_ = std::clamp(song_bar_, song_cur_bar_ - visible + 1, song_cur_bar_);
-        song_row_ = std::clamp(song_row_, song_cur_row_ - rows + 1, song_cur_row_);
+        if (song_cur_row_ < np) song_row_ = std::clamp(song_row_, song_cur_row_ - rows + 1, song_cur_row_);
+        else if (song_cur_row_ < np + na) song_auto_ = std::clamp(song_auto_, song_cur_row_ - np - vis_a + 1, song_cur_row_ - np);
         song_follow_ = false;
     }
     int used = std::max<int>({(int)m.song.size(), m.loop_to, song_cur_bar_ + 1});
     song_bar_ = std::clamp(song_bar_, 0, std::max(0, std::min(MAX_SONG_BARS, used + 1) - 1));
     if (song_bar_ > MAX_SONG_BARS - visible) song_bar_ = std::max(0, MAX_SONG_BARS - visible);
     song_row_ = std::clamp(song_row_, 0, (int)m.patterns.size() - rows);
+    song_auto_ = std::clamp(song_auto_, 0, std::max(0, na - vis_a));
     geo_.song_bars = m.song;
     int first = song_bar_, play_bar = step / STEPS_PER_BAR;
     geo_.grid = LEFT, geo_.first_bar = first, geo_.bar_w = CW, geo_.beat_w = CW, geo_.visible = visible;
@@ -1374,6 +2283,65 @@ void Tui::song_body(const Model& m, const Runtime& rt, int W, int H, int step, s
         geo_.row.push_back(pi + 1);
         lines.push_back(r.s);
     }
+
+    // The automations: the curve as a filled area, AUTO_H rows of eighth blocks, four columns a bar; the held ends
+    // dim, the columns with a point yellow. The label holds the shape and the range.
+    static const char* const blocks[9] = {" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
+    for (int ai = 0; ai < na; ai++) {
+        AutoInfo a{target_name(m, m.autos[ai].target), m.autos[ai].step, false, 0, 1, m.autos[ai].points, -1};
+        a.onoff = m.autos[ai].target.track && !m.autos[ai].target.fx && (m.autos[ai].target.param == "mute" || m.autos[ai].target.param == "solo");
+        if (auto_range) std::tie(a.lo, a.hi) = auto_range(a.name);
+        geo_.autos.push_back(a);
+    }
+    for (int k = 0; k < vis_a; k++) {
+        int ai = song_auto_ + k;
+        AutoInfo& a = geo_.autos[ai];
+        a.y = (int)lines.size();
+        AutoInfo e = a;  // what is drawn: the point being dragged at its new place
+        if (auto_drag_.on && auto_drag_.idx == ai) {
+            std::erase_if(e.pts, [&](auto& p) { return p.bar == auto_drag_.old_bar; });
+            e.pts.insert(std::upper_bound(e.pts.begin(), e.pts.end(), auto_drag_.bar, [](double b, auto& p) { return b < p.bar; }),
+                         AutoPoint{auto_drag_.bar, (float)auto_val(e, auto_drag_.f)});
+        }
+        std::string unit = unit_for ? unit_for("auto " + a.name) : "";
+        std::vector<Row> out(AUTO_H, Row{W});
+        bool here = song_cur_row_ == np + ai;
+        auto label = [&](const std::string& t) { return u8cut(t, LEFT - 2); };  // longer would push the curve aside
+        if (here && song_label_) cx_ = 1, cy_ = a.y;
+        out[0].add(" ").add(label(a.name), here ? marked("1", song_label_).c_str() : "");
+        out[1].add(" ").add(label(std::string(a.step ? "step" : "linear") + (e.pts.empty() ? ", no points" : "")), "2");
+        out[2].add(" ").add(label(with_unit(fmt(a.lo, 1), unit) + " … " + with_unit(fmt(a.hi, 1), unit)), "2");
+        for (auto& r : out) r.pad(LEFT);
+        for (int b = first; b < first + visible; b++) {
+            bool cur = here && !song_label_ && b == song_cur_bar_;
+            if (cur) cx_ = out[0].w, cy_ = a.y;
+            for (int c = 0; c < CW; c++) {
+                double pos = b + 1 + (c + 0.5) / CW;
+                bool pt = std::any_of(e.pts.begin(), e.pts.end(), [&](auto& p) { return (int)std::floor((p.bar - 1) * CW + 1e-9) == b * CW + c; });
+                bool held = e.pts.empty() || pos < e.pts.front().bar || pos > e.pts.back().bar;
+                int level = e.pts.empty() ? 0 : (int)std::lround(auto_frac(e, auto_at(e, pos)) * AUTO_H * 8);
+                for (int r = 0; r < AUTO_H; r++) {
+                    int fill = std::clamp(level - (AUTO_H - 1 - r) * 8, r == AUTO_H - 1 ? 1 : 0, 8);  // the bottom row always shows the line
+                    bool top = pt && (level - 1) / 8 == AUTO_H - 1 - r;
+                    std::string style = pt ? "1;33" : held ? "2" : "36";
+                    out[r].add(top ? "●" : e.pts.empty() ? (r == AUTO_H - 1 ? "·" : " ") : blocks[fill], marked(style, cur).c_str());
+                }
+            }
+        }
+        for (auto& r : out) {
+            geo_.row.push_back(0);
+            lines.push_back(r.s);
+        }
+    }
+    {
+        Row r{W};
+        bool cur = song_cur_row_ == np + na;
+        r.add(" ").add("+ automation", marked("2", cur).c_str());
+        if (cur) cx_ = 1, cy_ = (int)lines.size();
+        geo_.add_y = (int)lines.size();
+        geo_.row.push_back(0);
+        lines.push_back(r.s);
+    }
     (void)rt;
 }
 
@@ -1394,16 +2362,27 @@ void Tui::pattern_body(const Model& m, const Runtime& rt, int W, int step, std::
     }
     lines.push_back(tabs.s);
 
+    // A wider window gives the name column room for the longest track name (up to 12 and beyond if there is room).
+    int longest = 0;
+    for (auto& t : m.tracks) longest = std::max(longest, u8len(t.name));
+    for (auto& l : m.lfos) longest = std::max(longest, u8len(l.name));
+    int ex = std::clamp(longest + 1 - NAME_W, 0, std::max(0, W - MIN_W)), grid = GRID + ex;
+    geo_.name_end = NAME_W + 3 + ex;
+
     // With room for all bars, beats get a gap (20 cols per bar), else only bars (17).
     int bars_n = m.bars();
-    bool gaps = (W - GRID) / 20 >= bars_n;
+    bool gaps = (W - grid) / 20 >= bars_n;
     int bar_w = gaps ? 20 : 17, beat_w = gaps ? 5 : 4;
-    int bars_fit = std::max(1, (W - GRID) / bar_w);
+    int bars_fit = std::max(1, (W - grid) / bar_w);
     auto steps_of = [&](const TrackModel& t) -> const TrackSteps& { return t.steps[m.cur]; };
 
     for (auto& t : m.tracks) {
-        TrackInfo ti{t.name, t.kind, t.sample, t.channel, t.mute, t.solo, t.gain_db, {}, t.free};
+        TrackInfo ti{t.name, t.kind, t.sample, t.channel, t.mute, t.solo, t.gain_db, {}, t.free, t.env, {}, 0, {}};
         for (auto& f : t.fx) ti.fx.emplace_back(f.plugin, f.bypass);
+        ti.ghost_vel = t.ghost_vel;
+        ti.vcf = t.vcf;
+        for (auto& g : t.ghost)
+            if (std::string n = target_name(m, g.target); n.size() > t.name.size()) ti.ghost.emplace_back(n.substr(t.name.size() + 1), g.offset);
         geo_.info.push_back(ti);
     }
     for (auto& f : m.master_fx) geo_.master_fx.emplace_back(f.plugin, f.bypass);
@@ -1414,7 +2393,6 @@ void Tui::pattern_body(const Model& m, const Runtime& rt, int W, int step, std::
         for (auto& route : l.routes) li.routes.emplace_back(target_name(m, route.target), route.amount);
         geo_.lfos.push_back(std::move(li));
     }
-    if (refresh_menu_) refresh_menu_ = false, refresh_menu();
     // The keyboard cursor's rows: the tracks in display order (free ones last), what it can reach, the locks.
     geo_.texts.resize(m.tracks.size());
     geo_.nsteps.assign(m.tracks.size(), 0);
@@ -1433,6 +2411,7 @@ void Tui::pattern_body(const Model& m, const Runtime& rt, int W, int step, std::
         }
     int lfo_row = (int)geo_.order.size() + 1, master_row = lfo_row + (int)m.lfos.size();
     if (!m.tracks.empty()) fix_cursor();  // without tracks it stays where it was, to be on the first step when there are some
+    if (refresh_menu_) refresh_menu_ = false, refresh_menu();
 
     // The page follows the playhead, but after the cursor moved it shows the cursor until the playhead turns the page.
     int play_page = step / STEPS_PER_BAR / bars_fit;
@@ -1440,10 +2419,10 @@ void Tui::pattern_body(const Model& m, const Runtime& rt, int W, int step, std::
     bool on_step = cur_.kind == Cur::STEP && row_track(cur_.row) > 0 && !m.tracks[row_track(cur_.row) - 1].free;
     int first_bar = (follow_cursor_ && on_step ? cur_.idx / STEPS_PER_BAR / bars_fit : play_page) * bars_fit;
     int shown = std::min(bars_fit, bars_n - first_bar);
-    geo_.grid = GRID, geo_.first_bar = first_bar, geo_.bar_w = bar_w, geo_.beat_w = beat_w, geo_.visible = shown;
+    geo_.grid = grid, geo_.first_bar = first_bar, geo_.bar_w = bar_w, geo_.beat_w = beat_w, geo_.visible = shown;
 
     Row ruler{W};
-    ruler.pad(GRID);
+    ruler.pad(grid);
     for (int b = first_bar; b < first_bar + shown; b++) {
         std::vector<std::string> cells(bar_w, " ");
         std::string num = std::to_string(b + 1);
@@ -1470,15 +2449,15 @@ void Tui::pattern_body(const Model& m, const Runtime& rt, int W, int step, std::
             return mk;
         };
         r.add((i < 9 ? " " : "") + std::to_string(i + 1), "2").pad(3);
-        r.add(t.name, marked(audible ? "1" : "2", mark(Cur::NAME)).c_str()).pad(12);
+        r.add(t.name, marked(audible ? "1" : "2", mark(Cur::NAME)).c_str()).pad(12 + ex);
         bool drag_gain = val_.on && val_.moved && val_.kind == ValDrag::TRACK_GAIN && val_.track == (int)i + 1;
-        r.add(fmt(drag_gain ? val_.value : t.gain_db, 1) + "dB", marked(drag_gain ? "1;35" : "2", mark(Cur::GAIN)).c_str()).pad(19);
+        r.add(fmt(drag_gain ? val_.value : t.gain_db, 1) + "dB", marked(drag_gain ? "1;35" : "2", mark(Cur::GAIN)).c_str()).pad(19 + ex);
         r.add(t.mute ? "M" : " ", "1;31").add(t.solo ? "S" : " ", "1;33");
         if (!steps_of(t).nudge.empty()) r.add("~", "36");
         if (t.choke) r.add("c" + std::to_string(t.choke), "36");
-        r.pad(25);
+        r.pad(25 + ex);
         meter(r, rt.track_peak(t.id));
-        return r.pad(GRID);
+        return r.pad(grid);
     };
     // The effects behind a track (owner: its number, -1 = master) and a "+" to add one; all clickable.
     auto fx_cells = [&](Row& r, const std::vector<FxModel>& c, int owner) {
@@ -1518,7 +2497,7 @@ void Tui::pattern_body(const Model& m, const Runtime& rt, int W, int step, std::
                     if (drag_ >= 0 && dragged != drag_steps_.end() && dragged->second.count(gs))
                         r.add(vel_ ? glyph(vel_digit_ / 9.f) : drag_ == 2 ? "·" : "█", "1;35");
                     else {
-                        std::string sgr = styled(steps_of(t), pat.empty() ? 0 : gs % pat.size(), gs == step ? std::string("7") : (st.vel > 0 && audible) ? hit_style(st) : "2");
+                        std::string sgr = gs == step ? (st.repeats >= 2 && st.vel > 0 && audible ? hit_style(st, has_lock(steps_of(t), pat.empty() ? 0 : gs % pat.size()), true) : std::string("7")) : (st.vel > 0 || st.silent) && audible ? hit_style(st, has_lock(steps_of(t), pat.empty() ? 0 : gs % pat.size())) : "2";
                         int mk = mark_of(Cur::STEP, row_of[i], gs);
                         if (mk == 1) cx_ = r.w, cy_ = (int)lines.size();
                         r.add(step_glyph(st), marked(sgr, mk).c_str());
@@ -1550,10 +2529,10 @@ void Tui::pattern_body(const Model& m, const Runtime& rt, int W, int step, std::
         std::string err;
         auto pat = parse_pattern(steps_of(t).pattern, err);
         long len = (long)pat.size(), at = len ? free_step % len : 0;
-        long fit = std::max(4, (W - GRID) / 5 * 4), first = at / fit * fit;
+        long fit = std::max(4, (W - grid) / 5 * 4), first = at / fit * fit;
         if (follow_cursor_ && cur_.kind == Cur::STEP && row_track(cur_.row) == (int)i + 1) first = cur_.idx / fit * fit;
         for (long k = first; k < std::min(len, first + fit); k++) {
-            std::string sgr = styled(steps_of(t), k, k == at ? std::string("7") : (pat[k].vel > 0 && audible) ? hit_style(pat[k]) : "2");
+            std::string sgr = k == at ? (pat[k].repeats >= 2 && pat[k].vel > 0 && audible ? hit_style(pat[k], has_lock(steps_of(t), k), true) : std::string("7")) : (pat[k].vel > 0 || pat[k].silent) && audible ? hit_style(pat[k], has_lock(steps_of(t), k)) : "2";
             int mk = mark_of(Cur::STEP, row_of[i], (int)k);
             if (mk == 1) cx_ = r.w, cy_ = (int)lines.size();
             r.add(step_glyph(pat[k]), marked(sgr, mk).c_str());
@@ -1577,19 +2556,21 @@ void Tui::pattern_body(const Model& m, const Runtime& rt, int W, int step, std::
         auto cell = [&](int idx, const std::string& text, const char* sgr) {
             int mk = mark_of(Cur::LFO, lfo_row + (int)li, idx);
             if (mk == 1) cx_ = r.w, cy_ = (int)lines.size();
+            geo_.lfos[li].x0[idx] = r.w;
             r.add(text, marked(sgr, mk).c_str());
+            geo_.lfos[li].x1[idx] = r.w;
         };
         r.pad(3);
-        cell(0, l.name, "1");
-        r.pad(12);
+        cell(0, shorten(l.name, 8 + ex), "1");
+        r.pad(12 + ex);
         cell(1, l.shape + " " + l.rate, "2");
-        r.pad(23);
+        r.pad(23 + ex);
         if (l.reset) r.add("R", "36");
         if (l.uni) r.add("U", "36");
-        r.pad(25);
+        r.pad(25 + ex);
         int dot = std::clamp((int)std::lround((rt.lfo_value(l.id) + 1) * 4), 0, 8);
         for (int k = 0; k < 9; k++) r.add(k == dot ? "●" : k == 4 ? "┼" : "─", k == dot ? "1;35" : "2");
-        r.pad(GRID);
+        r.pad(grid);
         std::string routes;
         if (l.trigger)
             for (auto& t : m.tracks)
@@ -1602,11 +2583,11 @@ void Tui::pattern_body(const Model& m, const Runtime& rt, int W, int step, std::
     Row mr{W};
     bool drag_master = val_.on && val_.moved && val_.kind == ValDrag::MASTER_GAIN;
     int master_mark = mark_of(Cur::GAIN, master_row, 0);
-    mr.pad(3).add("master", "1").pad(12);
+    mr.pad(3).add("master", "1").pad(12 + ex);
     if (master_mark == 1) cx_ = mr.w, cy_ = (int)lines.size() + 1;  // behind the blank line
-    mr.add(fmt(drag_master ? val_.value : m.master_db, 1) + "dB", marked(drag_master ? "1;35" : "2", master_mark).c_str()).pad(25);
+    mr.add(fmt(drag_master ? val_.value : m.master_db, 1) + "dB", marked(drag_master ? "1;35" : "2", master_mark).c_str()).pad(25 + ex);
     meter(mr, rt.master_peak());
-    mr.pad(GRID);
+    mr.pad(grid);
     lines.push_back("");
     mark_head(-1);
     fx_cells(mr, m.master_fx, -1);

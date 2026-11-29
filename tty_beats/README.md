@@ -74,7 +74,8 @@ src/util.h       gemeinsame Formatierung
 src/tb.cpp       tb: dünner Client
 macros.tb        Makros: Befehlsmuster -> Befehle, wird bei Änderung neu geladen
 include/tb_plugin.h   Plugin-Interface (C-ABI)
-plugins/*.cpp    Insert-Effekte, werden von tbd selbst kompiliert
+plugins/<name>/<name>.cpp   Insert-Effekte, werden von tbd selbst kompiliert
+plugins/<name>/presets/*.pre   Presets des Plugins (`param=wert`, eins pro Zeile)
 tools/gensamples.cpp  erzeugt samples/*.wav
 projects/*.tb    Projekte = Skripte aus tb-Befehlen
 ```
@@ -82,9 +83,11 @@ projects/*.tb    Projekte = Skripte aus tb-Befehlen
 - **Atomare Änderungen:** Jede Anfrage (auch mehrere Befehle mit `;`) wird aufs
   Modell angewendet, daraus entsteht ein neuer unveränderlicher Snapshot, der per
   Pointer-Swap in den Audio-Thread geht. Schlägt ein Befehl fehl, wird nichts übernommen.
-- **Instrumente:** Plugins mit `note_on`/`note_off` (siehe `plugins/poly.cpp`) sind Instrumente
+- **Instrumente:** Plugins mit `note_on`/`note_off` (siehe `plugins/poly/poly.cpp`) sind Instrumente
   und stehen auf Synth-Spuren als erster Effekt.
-- **Plugins:** `plugins/<name>.cpp` anlegen, `tb plugin build <name>`. Laufende
+- **Plugins:** `plugins/<name>/<name>.cpp` anlegen, `tb plugin build <name>`. Laufende
   Instanzen werden auf den neuen Code umgestellt, Parameter bleiben erhalten.
   Compiler-Fehler kommen als Antwort zurück.
+- **Presets:** `tb track bass fx filter preset save dub` / `preset load dub` (ohne Namen: Liste);
+  im Effekt-Menü der TUI unter "presets…".
 - **Socket:** `.tb.sock` im Projektordner, überschreibbar mit `TB_SOCKET`.

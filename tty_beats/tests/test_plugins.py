@@ -1,4 +1,4 @@
-"""Writing plugins: tb plugin build compiles plugins/<name>.cpp and swaps running instances."""
+"""Writing plugins: tb plugin build compiles plugins/<name>/<name>.cpp and swaps running instances."""
 import os
 import time
 
@@ -32,7 +32,8 @@ class Plugins(TbTest):
     def source(self, name, factor="0.5", extra=True):
         text = TEMPLATE % {"name": name, "factor": factor, "count": 2 if extra else 1,
                            "extra_param": '{"other", "Other", "x", 0, 1, 0},' if extra else ""}
-        path = os.path.join(self.root, "plugins", name + ".cpp")
+        os.makedirs(os.path.join(self.root, "plugins", name), exist_ok=True)
+        path = os.path.join(self.root, "plugins", name, name + ".cpp")
         before = os.stat(path).st_mtime_ns if os.path.exists(path) else 0
         with open(path, "w") as f:
             f.write(text)
@@ -76,7 +77,7 @@ class Plugins(TbTest):
         self.source("myamp")
         self.ok("plugin build myamp")
         self.ok("track a fx add myamp")
-        with open(os.path.join(self.root, "plugins", "myamp.cpp"), "a") as f:
+        with open(os.path.join(self.root, "plugins", "myamp", "myamp.cpp"), "a") as f:
             f.write("\nthis is not C++;\n")
         text = self.err("plugin build myamp")
         self.assertIn("compile failed", text)
@@ -84,16 +85,18 @@ class Plugins(TbTest):
         self.assertAlmostEqual(self.level(), 0.25, places=3)
 
     def test_a_plugin_that_does_not_compile_is_not_listed(self):
-        with open(os.path.join(self.root, "plugins", "broken.cpp"), "w") as f:
+        os.makedirs(os.path.join(self.root, "plugins", "broken"))
+        with open(os.path.join(self.root, "plugins", "broken", "broken.cpp"), "w") as f:
             f.write("int main( {")
         self.err("plugin build broken")
         self.assertNotIn("broken", self.ok("plugin list"))
 
     def test_a_missing_source(self):
-        self.assertIn("no such plugin source: plugins/nothing.cpp", self.err("plugin build nothing"))
+        self.assertIn("no such plugin source: plugins/nothing/nothing.cpp", self.err("plugin build nothing"))
 
     def test_a_source_without_the_entry_point(self):
-        with open(os.path.join(self.root, "plugins", "noentry.cpp"), "w") as f:
+        os.makedirs(os.path.join(self.root, "plugins", "noentry"))
+        with open(os.path.join(self.root, "plugins", "noentry", "noentry.cpp"), "w") as f:
             f.write("int unrelated() { return 1; }\n")
         self.assertIn("tb_plugin_entry", self.err("plugin build noentry"))
         self.assertNotIn("noentry", self.ok("plugin list"))

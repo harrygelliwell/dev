@@ -39,6 +39,7 @@ struct FxInstance {
     std::shared_ptr<PluginLib> lib;
     void* inst = nullptr;
     std::vector<float> applied;  // audio thread: last values sent to set_param
+    float pitch = 0;             // audio thread: last value sent to pitch()
     FxInstance(std::shared_ptr<PluginLib> l, float sr);
     ~FxInstance();
 };
@@ -49,6 +50,8 @@ struct Voice {
     float gain = 0;
     int release = 0;  // > 0: fading out after a choke
     double rate = 1;  // the note's pitch relative to the track's root
+    double age = 0;   // output samples since the hit
+    float z[4] = {};  // the track's voice filter, left and right
 };
 
 // Per-track state that survives snapshot swaps (voices, buffers, meters).
@@ -84,7 +87,9 @@ struct Cond {
 
 // One step of a pattern: x{25%}[8]{12%} = hit with a condition, repeat with its own.
 struct Step {
-    float vel = 0;    // 0 = rest
+    float vel = 0;    // 0 = rest, or silent
+    bool silent = false;  // _: no sound, but locks, choke group and LFO triggers run and held notes end
+    bool ghost = false;   // o: a hit that also applies the track's ghost locks
     int repeats = 1;  // hits within the step
     float nudge = 0;  // x~30: offset in steps, added to the track's nudge list
     std::vector<int> notes;      // x:c3,e3 (MIDI numbers); empty = the track's root
@@ -101,6 +106,30 @@ struct LockRT {
     bool on = false;  // audio thread
 };
 
+// An automation in a snapshot: sets *base while the song plays. Points are in steps from the song start.
+struct AutoRT {
+    float* base;
+    bool step;
+    std::vector<double> pos;
+    std::vector<float> value;
+};
+
+// A ghost lock in a snapshot: while a ghost note sounds, *base is `offset` higher.
+struct GhostRT {
+    float* base;
+    float offset, orig;
+    bool on = false;  // audio thread
+};
+
+enum FilterMode { VCF_OFF, VCF_LP, VCF_HP, VCF_BP };
+
+// A sample track's voice filter (see VoiceFilter).
+struct VcfRT {
+    float mode = VCF_OFF;  // a FilterMode; a float so that locks, LFOs and automation reach it like any param
+    float cutoff = 2000, res = 0.1f, amount = 0;
+    Envelope env;
+};
+
 enum TrackKind { SAMPLE, SYNTH, MIDI };
 
 // A track's steps in one pattern.
@@ -115,11 +144,19 @@ struct TrackRT {
     std::shared_ptr<TrackState> st;
     std::shared_ptr<Sample> sample;
     std::vector<PatRT> pats;  // one per pattern
+    std::vector<GhostRT> ghost;
+    float ghost_vel = 0;      // added to a ghost note's velocity
     float gain_db = 0, pan = 0, pitch = 0;
-    bool audible = true;
+    bool audible = true;  // derived per block from mute and solo
+    float mute = 0, solo = 0;  // 0 off, else on; automation can set them
     float mod_gain = 0, mod_pan = 0, mod_pitch = 0;  // audio thread: LFO offsets
     float gl = 0, gr = 0, rate = 1;                  // derived from the above per block
     int choke = 0;
+    Envelope env;
+    VcfRT vcf;
+    float mod_env[4] = {}, mod_vcf[8] = {};  // audio thread: LFO offsets of attack, decay, sustain, release; cutoff, res, amount, the filter envelope and the type
+    Envelope env_now;                        // derived per block: the above plus the offsets
+    VcfRT vcf_now;
     bool free = false;
     std::vector<int> triggers;  // LFOs (indices) restarted by each hit
     std::vector<FxRT> fx;
@@ -170,6 +207,7 @@ struct Snapshot {
     float master_gain = 1;  // derived per block
     std::vector<LfoRT> lfos;
     std::vector<ModRT> mods;
+    std::vector<AutoRT> autos;
     std::vector<TrackRT> tracks;
     std::vector<FxRT> master_fx;
     std::shared_ptr<TrackState> master;
@@ -238,6 +276,7 @@ struct Library {
     std::string root;  // project root, for resolving relative paths
     std::shared_ptr<Sample> load_sample(const std::string& path, float sr, std::string& err);
     std::string resolve(const std::string& path) const;
+    std::shared_ptr<Sample> find_sample(const std::string& path, float sr) { return samples[resolve(path) + "@" + std::to_string((int)sr)].lock(); }  // loaded, else null
 };
 
 // Owns an Engine plus the persistent per-id objects behind its snapshots.
@@ -251,6 +290,7 @@ public:
     std::string preview(const std::string& path);  // takes effect with the next sync()
     void preview_stop() { preview_on_ = false, preview_seq_++; }
     float lfo_value(int lfo_id) const;
+    std::shared_ptr<Sample> sample(const std::string& path) const { return lib_.find_sample(path, engine.sr); }
     Engine engine;
 
 private:

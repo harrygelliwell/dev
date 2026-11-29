@@ -4,8 +4,8 @@
 
 enum { BITS, DOWNSAMPLE, MIX, NP };
 static const tb_param_info params[] = {
-    {"bits", "Bits", "bits", 1, 24, 8},
-    {"downsample", "Downsample", "x", 1, 32, 4},
+    {"bits", "Bits", "bits", 1, 24, 8, TB_PARAM_INT},
+    {"downsample", "Downsample", "x", 1, 32, 4, TB_PARAM_INT},
     {"mix", "Mix", "%", 0, 100, 100},
 };
 

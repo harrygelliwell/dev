@@ -5,7 +5,7 @@
 
 enum { MODE, CUTOFF, RESO, MIX };
 static const tb_param_info params[] = {
-    {"mode", "Mode", "0=lowpass 1=highpass 2=bandpass", 0, 2, 0},
+    {"mode", "Mode", "0=lowpass 1=highpass 2=bandpass", 0, 2, 0, TB_PARAM_INT},
     {"cutoff", "Cutoff", "Hz", 20, 20000, 2000},
     {"reso", "Resonance", "%", 0, 100, 10},
     {"mix", "Mix", "%", 0, 100, 100},

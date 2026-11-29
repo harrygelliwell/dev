@@ -1,0 +1,16 @@
+# tty_beats project
+tempo 120
+loop 4
+master gain 0
+
+track add kick kick808.wav
+track kick pattern x...x...x...x...
+track kick decay 185
+track kick sustain 0
+track kick tension decay 0.6
+
+track add hihat hat.wav
+track hihat pattern "..x.......x..... ..x.......x5.... ..x.......x..... ..x.......x4...."
+
+track add shakes ""
+track shakes pattern ".x.............. ................ ................ ................"

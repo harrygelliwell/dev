@@ -1,6 +1,8 @@
 // Project model: plain values, owned by the control thread.
 // Every command edits a Model; Runtime::sync() turns it into a render snapshot.
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <string>
 #include <vector>
@@ -38,6 +40,45 @@ struct TrackSteps {
     std::vector<Lock> locks;
 };
 
+// Amplitude envelope of a sample hit, in ms (sustain: level 0..1). The defaults leave the sample as it is.
+// The gate is the whole sample: the release is the last `release` ms of it.
+// Each stage has a tension (-1..1): 0 is a straight line, positive starts slow and ends fast, negative the other way.
+struct Envelope {
+    float attack = 0, decay = 0, sustain = 1, release = 0;
+    float attack_t = 0, decay_t = 0, release_t = 0;
+    bool bypass = false;  // the values stay, the sample plays as it is
+    bool neutral() const { return bypass || (attack <= 0 && decay <= 0 && sustain >= 1 && release <= 0); }
+    // Progress 0..1 of a stage at x (0..1) along it.
+    static double shape(double x, double tension) {
+        if (std::fabs(tension) < 1e-3) return x;
+        double k = tension * 5;
+        return std::expm1(k * x) / std::expm1(k);
+    }
+    // Level `age` ms after the hit with `left` ms of the sample remaining.
+    float level(double age, double left) const {
+        double l = age < attack ? shape(age / attack, attack_t)
+                 : age < attack + decay ? 1 - (1 - sustain) * shape((age - attack) / decay, decay_t) : sustain;
+        if (release > 0 && left < release) l *= 1 - shape(1 - std::max(0.0, left) / release, release_t);
+        return (float)l;
+    }
+};
+
+// A filter on every voice of a sample track, with an envelope of its own: the cutoff goes up by `amount`
+// octaves times the envelope's level (0..1) over the sample, like the amplitude envelope.
+struct VoiceFilter {
+    std::string type = "off";  // off | lp | hp | bp
+    float cutoff = 2000, res = 0.1f, amount = 0;  // Hz, 0..1, octaves
+    Envelope env;
+};
+
+inline int vcf_type_index(const std::string& type) { return type == "lp" ? 1 : type == "hp" ? 2 : type == "bp" ? 3 : 0; }
+
+// What a ghost note (o) changes about the track while it sounds, relative to the current value.
+struct GhostLock {
+    ModTarget target;  // a param of the track or its effects
+    float offset = 0;  // in the param's units
+};
+
 struct TrackModel {
     int id = 0;
     std::string name;
@@ -46,8 +87,12 @@ struct TrackModel {
     int root = 60;                // note of an x without one (c4); samples play at this pitch
     std::string sample;   // path as given by the user
     std::vector<TrackSteps> steps;  // one per Model::patterns
+    float ghost_vel = -35;          // a ghost note (o) is a hit of velocity 75% plus this, in percent points (-35: 40%)
+    std::vector<GhostLock> ghost;
     float gain_db = 0, pan = 0, pitch = 0;
     int choke = 0;  // choke group, 0 = off; a hit cuts all voices of its group
+    Envelope env;   // sample tracks
+    VoiceFilter vcf;  // sample tracks
     bool free = false;  // runs on its own length, ignores the loop (reset only by stop/rewind)
     bool mute = false, solo = false;
     std::vector<FxModel> fx;
@@ -56,6 +101,19 @@ struct TrackModel {
 struct Route {
     ModTarget target;
     float amount = 0;  // in the target's units (octaves for an LFO's rate)
+};
+
+// A curve over the song: the target's value at bars (1-based, fractions allowed), held before the
+// first and after the last point. Only the song view plays it.
+struct AutoPoint {
+    double bar = 1;
+    float value = 0;
+};
+
+struct AutoModel {
+    ModTarget target;
+    bool step = false;  // jump at each point instead of a ramp to the next
+    std::vector<AutoPoint> points;  // sorted by bar
 };
 
 struct LfoModel {
@@ -88,6 +146,7 @@ struct Model {
     std::vector<TrackModel> tracks;
     std::vector<FxModel> master_fx;
     std::vector<LfoModel> lfos;
+    std::vector<AutoModel> autos;
     int next_id = 1;
 
     // Transport: not part of undo history.

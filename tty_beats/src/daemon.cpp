@@ -93,29 +93,30 @@ pattern plays in each bar, at most one per bar; a run of bars starts the pattern
                                     cell is explained (for a step every symbol of its text: ~10 microtiming,
                                     {50%} chance, [4] repeats ...), the bottom line shows the last message or
                                     the line being typed. PgUp/PgDn switch the pattern, Tab the view, in the
-                                    console too; Ctrl+PgUp/PgDn scroll its log; Alt+PgDn duplicates the pattern, Alt+PgUp removes it. Repeats show as braille dots
-                                    (denser = faster) and warmer colours. Arrows move the cursor, Shift+arrows far (8
-                                    steps, the effects as a group, 4 bars; Up/Down: the next section - tracks,
+                                    console too; Ctrl+PgUp/PgDn scroll its log; Alt+PgDn duplicates the pattern, Alt+PgUp removes it. A repeated step is a cell with a dark symbol (finer rasters, then diamonds)
+                                    (denser = faster, each repeat count has its own pattern). Arrows move the cursor (Left of the first cell wraps to the last), Shift+arrows far (to the next part: name,
+                                    gain, steps, effects; in the steps 16 at a time, but a Shift jump right after
+                                    one into the steps goes through them to the next part; 4 bars; Up/Down: the next section - tracks,
                                     free tracks, LFOs, master - or 10 rows within one of 10 or more), Ctrl+arrows
-                                    select (steps of several tracks, or bars of one row), Ctrl+Shift whole blocks of 8 steps (Up/Down: one row).
+                                    select (steps of several tracks, or bars of one row), Ctrl+Shift whole blocks of 16 steps (Up/Down: one row).
                                     The LFO rows have three cells (name, shape and rate, routes), each with a menu;
                                     in a menu Right enters a submenu, Left goes back, Alt+Up/Down changes the
-                                    value under the selection (Shift: bigger steps), Enter types it.
+                                    value under the selection (Shift: round steps, Ctrl+Alt: fine ones), Enter types it.
                                     Pattern view: the cursor visits the header (pattern, tempo, length), each
-                                    track (name, gain, steps, effects, +) and the master. Space sets / clears
-                                    the selected steps, 1-9 set their velocity, Backspace/Del clear them,
+                                    track (name, gain, steps, effects, +) and the master. x / . set / clear
+                                    the selected steps, m / s mute / solo the track (on an effect: bypass it / bypass all the others), 1-9 set their velocity, 0 makes them silent (_), Backspace/Del clear them,
                                     Alt+Up/Down add / remove repeats [n] of the hits, Alt+Left/Right move
-                                    their microtiming ~n by 1% (with Shift 10%). Alt+Up/Down on the other
-                                    fields: tempo (Shift 10), pattern, length (Shift 4), sample, MIDI channel,
-                                    gain (0.5 dB, Shift 5); not on synths and effects. Ctrl+Space plays from
-                                    the start / stops; in the song view it plays / pauses. Enter opens what a
+                                    their microtiming ~n by 1% (with Shift to multiples of 10%). Alt+Up/Down on the other
+                                    fields: tempo (Shift: multiples of 10, Ctrl+Alt 0.1), pattern, length (Shift: multiples of 4), sample,
+                                    MIDI channel, gain (0.5 dB, Shift: multiples of 5, Ctrl+Alt 0.1); not on synths and effects. Space plays / pauses,
+                                    Ctrl+Space plays from the start (in the song view from the loop start). Enter opens what a
                                     click would: a menu on a name, effect (its params, then bypass, remove,
                                     replace), LFO (its settings and routes) or the pattern; on a gain, tempo or length
                                     a line for a value; on a step the lock menu (● = locked here, choose
-                                    one to type its value, off removes it, Del removes it too). Space on a
-                                    name mutes, on an effect bypasses it; Del on an effect removes it.
-                                    Song view: Space sets the cursor row's pattern in the selected bars (or
-                                    clears them if it is there), Backspace/Del clear them.
+                                    one to type its value, off removes it, Del removes it too). Del on an
+                                    effect removes it; Alt+Left/Right on an effect move it in the chain.
+                                    Song view: x sets the cursor row's pattern in the selected bars, . and
+                                    Backspace/Del clear them.
   switch <pattern>                  edit this pattern (number or name); PgUp/PgDn
   pattern                           list the patterns
   pattern add [<name>]              (p add) new empty pattern, switch to it
@@ -139,7 +140,9 @@ tracks (sample tracks)
   track <track> pitch <semitones>
   track <track> mute | unmute | solo | unsolo
   track <track> pattern [<steps>]   the steps in the current pattern; no steps: show them. One char per 16th: . rest, x hit, X accent,
-                                    o ghost, 1-9 velocity; spaces and | ignored.
+                                    o ghost (a hit with the track's ghost lock),
+                                    _ silent step (velocity 0: no sound, but its locks, choke group and LFO triggers
+                                    run and held notes end), 1-9 velocity; spaces and | ignored.
                                     x[4] repeats the hit 4 times within the step
                                     (2..128, x[4] = 64ths). Conditions: x{4} plays
                                     every 4th time, x{25%} with 25% chance; after
@@ -164,11 +167,37 @@ tracks (sample tracks)
                                     e.g. kick step 20 gain -4, kick s 2.1.1 filter cutoff 800 {20%}
   track <track> step <pos> <param> off      remove that lock (clear: all of the steps)
   track <track> step <pos>          show the steps and their locks
+  track <track> ghost               the track's ghost lock: what a ghost note (o) changes while it sounds
+  track <track> ghost vel <percent>   velocity relative to a hit x, in percent points (default -35: 40%)
+  track <track> ghost <param> <offset>   added to the param's current value (a step lock first, then the
+                                    offset on top); e.g. track hat ghost filter cutoff -500
+  track <track> ghost <param> off | clear   remove one / all (clear also resets vel)
   track <track> nudge [<v> ...]     microtiming per step in % of a 16th (-50..50),
                                     repeats on its own length; no values = off.
                                     Shuffle: nudge 0 25   (every 2nd 16th 25% late)
   track <track> choke <group>       a hit cuts all voices of the same group
                                     (also its own track); 0 = off
+  track <track> attack|decay|release <ms>    amplitude envelope of every hit of a sample
+  track <track> sustain <level>     track (level 0..1). The hit is held until the
+                                    release, which fades out the end of the sample.
+  track <track> tension attack|decay|release <v>   bends that stage: 0 straight (default), -1..1;
+                                    positive starts slow and ends fast, negative the other way.
+  track <track> envelope bypass [on|off]   the sample plays as it is, the values stay
+  track <track> vcf                 the voice filter of a sample track: every hit is filtered, the cutoff
+                                    follows an envelope of its own over the sample. Off by default.
+  track <track> vcf type off|lp|hp|bp   low-pass, high-pass or band-pass
+  track <track> vcf cutoff <Hz>     20..20000 (default 2000)
+  track <track> vcf res <0..1>      resonance (default 0.1)
+  track <track> vcf amount <octaves>   the cutoff moves up (down if negative) by this much at the
+                                    filter envelope's level 1; -8..8, 0 = a fixed cutoff
+  track <track> vcf attack|decay|release <ms>   the filter envelope: like the amplitude envelope above,
+  track <track> vcf sustain <level>   level 0..1; also tension and envelope bypass:
+                                    track <track> vcf tension attack|decay|release <v>, vcf envelope bypass
+                                    Params can be locked, modulated and automated like others:
+                                    <track> attack|decay|sustain|release, <track> vcf cutoff|res|amount|attack|...|type
+                                    (the type as a number: 0 off, 1 lp, 2 hp, 3 bp).
+                                    All off by default (the sample plays as it is).
+                                    Enter on the track's name opens an editor (f there: the voice filter page).
   track <track> free [on|off]       free track: runs on its own pattern length and
                                     ignores the loop (real polyrhythms); stop/rewind
                                     restart it. All track commands work on free tracks.
@@ -198,9 +227,28 @@ insert effects (<effect> = plugin name or position 1, 2, ...)
                                     time/rate params that list "or a note value" also
                                     take 1/8 1/4d 1/8t (follows the tempo) or 0.5hz
   track <track> fx <effect> bypass [on|off]
+  track <track> fx <effect> preset                 list the plugin's presets
+  track <track> fx <effect> preset save <name>     all params into plugins/<plugin>/presets/<name>.pre
+  track <track> fx <effect> preset load <preset>   set all params from it (bypass stays)
   master fx ...                     the same for the master; short form: fx <track> ...
                                     `fx` may be left out: track bass filter cutoff 800
                                     (not for the gain plugin, gain is the track's gain)
+
+automation (a curve over the song's bars; only the song view plays it. Bars count from 1,
+fractions are allowed: 5.5 is the middle of bar 5. Locks sound over it, LFOs add on top)
+  auto                              list the automations
+  auto <target> add                 new, empty automation (set creates it too)
+  auto <target> set <bar> <value>   point (again = change); value in the target's units,
+                                    held before the first and after the last point
+  auto <target> rm <bar>            remove the point at that bar
+  auto <target> shape linear|step   ramp between points (default) or jump at each point
+  auto <target> clear               remove the automation
+  auto <target> to <target>         the automation moves to another target, its points stay (cut to the new range)
+  auto <target> copy <target>       the same curve on another target as well (the new one must have none)
+                                    targets: <track> gain|pan|pitch, <track> <effect> <param>,
+                                    master gain, master <effect> <param>; sample tracks also
+                                    <track> attack|decay|sustain|release and <track> vcf ... (not LFO params)
+                                    e.g. auto bass filter cutoff set 5 400
 
 lfos (modulation: target = set value + lfo output * amount, clamped to its range)
   lfo add <name> [shape] [rate]     defaults: sine 1/4
@@ -221,12 +269,13 @@ lfos (modulation: target = set value + lfo output * amount, clamped to its range
   lfo <lfo> to <target> <amount>    route (again = change amount); amount in the
                                     target's units. Several LFOs on one target add up.
                                     targets: <track> gain|pan|pitch, <track> <effect> <param>,
-                                    master gain, master <effect> <param>,
+                                    <track> attack|decay|sustain|release and <track> vcf cutoff|res|amount|attack|
+                                    decay|sustain|release (sample tracks), master gain, master <effect> <param>,
                                     <lfo> rate (amount in octaves)|depth|phase
                                     e.g. lfo wobble to bass filter cutoff 1500
   lfo <lfo> unmap <target>|all
 
-plugins (sources in plugins/<name>.cpp, interface in include/tb_plugin.h)
+plugins (sources in plugins/<name>/<name>.cpp, interface in include/tb_plugin.h)
   plugin list
   plugin info <plugin>              params with unit, range, default
   plugin build [<plugin> ...]       compile changed sources, hot-swap running instances
@@ -266,7 +315,7 @@ static std::vector<Macro> g_macros;
 static std::string g_macro_help;  // help entries of all macros
 
 // Top-level command words; names of tracks and LFOs may not be one of them.
-static const Args COMMANDS = {"synth", "midi", "status", "help", "quit", "play", "stop", "pause", "rewind", "tempo", "loop", "jump", "view", "switch", "pattern", "song", "master",
+static const Args COMMANDS = {"synth", "midi", "status", "help", "quit", "play", "stop", "pause", "rewind", "tempo", "loop", "jump", "view", "switch", "pattern", "song", "auto", "master",
                               "track", "t", "lfo", "fx", "plugin", "samples", "sample", "undo", "redo", "save",
                               "load", "render"};
 
@@ -457,7 +506,11 @@ static bool parse_steps(const std::string& s, int& first, int& last) {
 
 static std::string group_bars(const std::vector<std::string>& steps) {
     std::string s;
-    for (size_t i = 0; i < steps.size(); i++) s += (i && i % STEPS_PER_BAR == 0 ? " " : "") + steps[i];
+    for (size_t i = 0; i < steps.size(); i++) {
+        // a space also keeps a nudge (x~1) from swallowing the digit of a velocity step behind it (x~13)
+        bool glued = i && isdigit((unsigned char)steps[i - 1].back()) && isdigit((unsigned char)steps[i][0]);
+        s += (i && (i % STEPS_PER_BAR == 0 || glued) ? " " : "") + steps[i];
+    }
     return s;
 }
 
@@ -515,6 +568,13 @@ static double value(const std::string& in, double cur) {
     return rel ? cur + v : v;
 }
 
+// A count (bars, a group, a position): value(), but not 2.7.
+static int whole_value(const std::string& in, double cur, const char* what) {
+    double v = value(in, cur);
+    if (v != std::floor(v) || std::abs(v) > 1e9) throw Error(std::string(what) + " takes whole numbers: '" + in + "'");
+    return (int)v;
+}
+
 // Shell-like tokenizer for scripts: quotes, '#' comments, ';' and newlines split commands.
 static std::vector<Args> tokenize(const std::string& text) {
     std::vector<Args> cmds(1);
@@ -554,14 +614,24 @@ static std::vector<Args> tokenize(const std::string& text) {
 
 // ---------------------------------------------------------------- plugins
 
-static std::string plugin_src(const std::string& name) { return g_root + "/plugins/" + name + ".cpp"; }
+static std::string plugin_dir(const std::string& name) { return g_root + "/plugins/" + name; }
+static std::string plugin_src(const std::string& name) { return plugin_dir(name) + "/" + name + ".cpp"; }
+static std::string preset_dir(const std::string& name) { return plugin_dir(name) + "/presets"; }
 
-// Compiles (if needed) and loads plugins/<name>.cpp. Versioned file names
+// Names of the folders in plugins/ that hold a source.
+static std::vector<std::string> plugin_names() {
+    std::vector<std::string> r;
+    for (auto& e : fs::directory_iterator(g_root + "/plugins"))
+        if (e.is_directory() && fs::exists(plugin_src(e.path().filename()))) r.push_back(e.path().filename());
+    return r;
+}
+
+// Compiles (if needed) and loads plugins/<name>/<name>.cpp. Versioned file names
 // make dlopen load fresh code; the old library lives on until its last
 // instance is gone.
 static std::string load_plugin(Library& lib, const std::string& name, std::string& log) {
     std::string src = plugin_src(name);
-    if (!fs::exists(src)) return "no such plugin source: plugins/" + name + ".cpp";
+    if (!fs::exists(src)) return "no such plugin source: plugins/" + name + "/" + name + ".cpp";
     auto mtime = [](const std::string& f) {
         struct stat st;
         stat(f.c_str(), &st);
@@ -619,9 +689,8 @@ class Daemon {
 public:
     Daemon(float sr) : rt_(std::make_unique<Runtime>(lib_, sr)) {
         lib_.root = g_root;
-        for (auto& e : fs::directory_iterator(g_root + "/plugins")) {
-            if (e.path().extension() != ".cpp") continue;
-            std::string log, name = e.path().stem();
+        for (auto& name : plugin_names()) {
+            std::string log;
             auto err = load_plugin(lib_, name, log);
             if (!err.empty()) std::cerr << "plugin " << name << ": " << err << "\n";
         }
@@ -654,6 +723,8 @@ public:
                     std::erase_if(l.routes, [&](auto& r) { return target_name(model_, r.target).empty(); });
                     if (l.trigger && trigger_name(l).empty()) l.trigger = 0;
                 }
+                for (auto& t : model_.tracks) std::erase_if(t.ghost, [&](auto& g) { return target_name(model_, g.target).empty(); });
+                std::erase_if(model_.autos, [&](auto& a) { return target_name(model_, a.target).empty(); });
                 for (auto& t : model_.tracks)
                     for (auto& st : t.steps)
                         std::erase_if(st.locks, [&](auto& l) { return target_name(model_, l.target).empty(); });
@@ -839,20 +910,67 @@ private:
         return "lock " + lock_name(t, l.target) + " " + fmt(l.value) + (l.cond.empty() ? "" : " {" + l.cond + "}");
     }
 
-    // Range and set value of a track or effect param.
-    std::tuple<float, float, float> target_range(const ModTarget& target) {
-        for (auto& t : model_.tracks) {
-            if (t.id != target.track) continue;
-            if (target.param == "pan" && !target.fx) return {-1.f, 1.f, t.pan};
-            if (target.param == "pitch" && !target.fx) return {-48.f, 48.f, t.pitch};
-            if (!target.fx) return {-96.f, 24.f, t.gain_db};
-            for (auto& f : t.fx)
+    // The unit of a track or effect param ("" if it has none).
+    std::string unit_of(const ModTarget& target) {
+        if (target.fx) {
+            const std::vector<FxModel>* chain = &model_.master_fx;
+            if (target.track) {
+                auto it = std::find_if(model_.tracks.begin(), model_.tracks.end(), [&](auto& t) { return t.id == target.track; });
+                if (it == model_.tracks.end()) return "";
+                chain = &it->fx;
+            }
+            for (auto& f : *chain)
                 if (f.id == target.fx) {
                     auto& pl = plugin(f.plugin);
-                    auto& p = pl.desc->params[pl.param_index(target.param)];
-                    return {p.min, p.max, f.params.count(p.id) ? f.params.at(p.id) : p.def};
+                    int i = pl.param_index(target.param);
+                    return i < 0 ? "" : pl.desc->params[i].unit;
                 }
+            return "";
         }
+        const std::string& p = target.param;
+        if (p == "gain") return "dB";
+        if (p == "pitch") return "st";
+        if (p == "vcf cutoff") return "Hz";
+        if (p == "vcf amount") return "oct";
+        if (p == "attack" || p == "decay" || p == "release" || (p.starts_with("vcf ") && p != "vcf res" && p != "vcf sustain")) return "ms";
+        return "";
+    }
+
+    // Range and set value of a track or effect param.
+    std::tuple<float, float, float> target_range(const ModTarget& target) {
+        const std::vector<FxModel>* chain = &model_.master_fx;
+        if (target.track) {
+            auto it = std::find_if(model_.tracks.begin(), model_.tracks.end(), [&](auto& t) { return t.id == target.track; });
+            if (it == model_.tracks.end()) throw Error("unknown target");
+            if (target.param == "pan" && !target.fx) return {-1.f, 1.f, it->pan};
+            if (target.param == "pitch" && !target.fx) return {-48.f, 48.f, it->pitch};
+            if (target.param == "mute" && !target.fx) return {0.f, 1.f, it->mute ? 1.f : 0.f};
+            if (target.param == "solo" && !target.fx) return {0.f, 1.f, it->solo ? 1.f : 0.f};
+            if (!target.fx) {
+                const Envelope &e = it->env, &fe = it->vcf.env;
+                const std::string& p = target.param;
+                if (p == "attack") return {0.f, 10000.f, e.attack};
+                if (p == "decay") return {0.f, 10000.f, e.decay};
+                if (p == "sustain") return {0.f, 1.f, e.sustain};
+                if (p == "release") return {0.f, 10000.f, e.release};
+                if (p == "vcf cutoff") return {20.f, 20000.f, it->vcf.cutoff};
+                if (p == "vcf res") return {0.f, 1.f, it->vcf.res};
+                if (p == "vcf amount") return {-8.f, 8.f, it->vcf.amount};
+                if (p == "vcf attack") return {0.f, 10000.f, fe.attack};
+                if (p == "vcf decay") return {0.f, 10000.f, fe.decay};
+                if (p == "vcf sustain") return {0.f, 1.f, fe.sustain};
+                if (p == "vcf release") return {0.f, 10000.f, fe.release};
+                if (p == "vcf type") return {0.f, 3.f, (float)vcf_type_index(it->vcf.type)};
+                return {-96.f, 24.f, it->gain_db};
+            }
+            chain = &it->fx;
+        } else if (!target.fx) return {-96.f, 24.f, model_.master_db};
+        for (auto& f : *chain)
+            if (f.id == target.fx) {
+                auto& pl = plugin(f.plugin);
+                auto& p = pl.desc->params[pl.param_index(target.param)];
+                return {p.min, p.max, f.params.count(p.id) ? f.params.at(p.id) : p.def};
+            }
         throw Error("unknown target");
     }
 
@@ -884,7 +1002,7 @@ private:
     }
 
     // Every modulation target with its range.
-    std::vector<std::pair<std::string, std::string>> all_targets() {
+    std::vector<std::pair<std::string, std::string>> all_targets(bool switches = false) {  // switches: mute and solo, which only automation takes
         std::vector<std::pair<std::string, std::string>> r;
         auto add = [&](ModTarget t, const std::string& now, const std::string& info) {
             r.emplace_back(target_name(model_, t), "now " + now + " · " + info);
@@ -895,21 +1013,39 @@ private:
                     for (int i = 0; i < it->second->desc->num_params; i++) {
                         auto& p = it->second->desc->params[i];
                         auto v = f.params.find(p.id);
-                        add({track, 0, f.id, p.id}, fmt(v == f.params.end() ? p.def : v->second), range(p));
+                        add({track, 0, f.id, p.id}, with_unit(fmt(v == f.params.end() ? p.def : v->second), p.unit), range(p));
                     }
         };
-        add({0, 0, 0, "gain"}, fmt(model_.master_db, 1), "dB");
+        add({0, 0, 0, "gain"}, with_unit(fmt(model_.master_db, 1), "dB"), "dB");
         add_fx(0, model_.master_fx);
         for (auto& t : model_.tracks) {
-            add({t.id, 0, 0, "gain"}, fmt(t.gain_db, 1), "dB");
+            add({t.id, 0, 0, "gain"}, with_unit(fmt(t.gain_db, 1), "dB"), "dB");
             add({t.id, 0, 0, "pan"}, fmt(t.pan), "-1..1");
-            add({t.id, 0, 0, "pitch"}, fmt(t.pitch), "semitones");
+            add({t.id, 0, 0, "pitch"}, with_unit(fmt(t.pitch), "st"), "semitones");
+            if (switches) {
+                add({t.id, 0, 0, "mute"}, t.mute ? "1" : "0", "0 off, 1 on");
+                add({t.id, 0, 0, "solo"}, t.solo ? "1" : "0", "0 off, 1 on");
+            }
+            if (t.kind == "sample") {
+                add({t.id, 0, 0, "attack"}, with_unit(fmt(t.env.attack), "ms"), "ms");
+                add({t.id, 0, 0, "decay"}, with_unit(fmt(t.env.decay), "ms"), "ms");
+                add({t.id, 0, 0, "sustain"}, fmt(t.env.sustain), "0..1");
+                add({t.id, 0, 0, "release"}, with_unit(fmt(t.env.release), "ms"), "ms");
+                add({t.id, 0, 0, "vcf cutoff"}, with_unit(fmt(t.vcf.cutoff), "Hz"), "Hz");
+                add({t.id, 0, 0, "vcf res"}, fmt(t.vcf.res), "0..1");
+                add({t.id, 0, 0, "vcf amount"}, with_unit(fmt(t.vcf.amount), "oct"), "octaves");
+                add({t.id, 0, 0, "vcf attack"}, with_unit(fmt(t.vcf.env.attack), "ms"), "ms");
+                add({t.id, 0, 0, "vcf decay"}, with_unit(fmt(t.vcf.env.decay), "ms"), "ms");
+                add({t.id, 0, 0, "vcf sustain"}, fmt(t.vcf.env.sustain), "0..1");
+                add({t.id, 0, 0, "vcf release"}, with_unit(fmt(t.vcf.env.release), "ms"), "ms");
+                add({t.id, 0, 0, "vcf type"}, fmt(vcf_type_index(t.vcf.type)), "0..3 = off lp hp bp");
+            }
             add_fx(t.id, t.fx);
         }
         for (auto& l : model_.lfos) {
             add({0, l.id, 0, "rate"}, l.rate, "octaves");
             add({0, l.id, 0, "depth"}, fmt(l.depth), "0..1");
-            add({0, l.id, 0, "phase"}, fmt(l.phase), "degrees");
+            add({0, l.id, 0, "phase"}, fmt(l.phase) + "°", "degrees");
         }
         return r;
     }
@@ -957,9 +1093,9 @@ private:
     }
 
     // The next word of a modulation target after `prefix`: an owner, effect, or param with its range.
-    Items target_next(const Args& prefix) {
+    Items target_next(const Args& prefix, bool switches) {
         Items r;
-        for (auto& [name, info] : all_targets()) {
+        for (auto& [name, info] : all_targets(switches)) {
             Args w;
             std::istringstream in(name);
             for (std::string x; in >> x;) w.push_back(x);
@@ -1000,8 +1136,20 @@ private:
             std::istringstream in(list.str());
             for (std::string l; std::getline(in, l);) r.emplace_back(l, "");
         } else if (kind == "target")
-            r = target_next({});
-        else if (kind == "effect")
+            r = target_next({}, !typed.empty() && typed[0] == "auto");
+        else if (kind == "preset") {  // of the plugin of the <effect> typed so far
+            auto at = [&](const std::string& k) {
+                for (size_t i = 0; i < words.size() && i < typed.size(); i++)
+                    if (is_placeholder(words[i][0]) && kind_of(words[i][0]) == k) return (int)i;
+                return -1;
+            };
+            int t = at("track"), e = at("effect");
+            if (t >= 0 && e >= 0) try {
+                auto& c = chain(typed[t]);
+                for (auto& n : presets(c[effect(c, typed[e])].plugin)) r.emplace_back(n, "preset");
+            } catch (Error&) {
+            }
+        } else if (kind == "effect")
             for (size_t i = 0; i < words.size() && i < typed.size(); i++)
                 if (is_placeholder(words[i][0]) && kind_of(words[i][0]) == "track") try {
                     for (auto& f : chain(typed[i])) r.emplace_back(f.plugin, "effect");
@@ -1061,16 +1209,16 @@ private:
     }
 
     // Like parse_target_exact(), but a wrong or incomplete target lists what may come next.
-    ModTarget parse_target(Args words) {
+    ModTarget parse_target(Args words, bool switches = false) {
         words = canonical_target(words);  // bass fx 4 cutoff, bass 4 cutoff, bass filter cutoff
         std::string path;
         for (auto& w : words) path += (path.empty() ? "" : " ") + w;
         try {
-            return parse_target_exact(words, path);
+            return parse_target_exact(words, path, switches);
         } catch (Error& e) {
             for (size_t n = words.size();; n--) {  // the longest valid prefix
                 Args prefix(words.begin(), words.begin() + n);
-                auto next = target_next(prefix);
+                auto next = target_next(prefix, switches);
                 if (!next.empty()) {
                     std::string after;
                     for (auto& w : prefix) after += (after.empty() ? "" : " ") + w;
@@ -1083,7 +1231,7 @@ private:
     }
 
     // bass filter cutoff | kick gain | master comp ratio | wobble rate
-    ModTarget parse_target_exact(const Args& p, const std::string& path) {
+    ModTarget parse_target_exact(const Args& p, const std::string& path, bool switches) {
         if (p.size() < 2 || p.size() > 3) throw Error("bad target '" + path + "'");
         ModTarget t;
         for (auto& l : model_.lfos)
@@ -1100,8 +1248,16 @@ private:
             t.track = tr.id;
             c = &tr.fx;
         }
+        static const Args env_params = {"attack", "decay", "sustain", "release"}, vcf_params = {"cutoff", "res", "amount", "attack", "decay", "sustain", "release", "type"};
+        auto sample_track = [&] { return t.track && track(p[0]).kind == "sample"; };
+        auto has = [](const Args& v, const std::string& w) { return std::find(v.begin(), v.end(), w) != v.end(); };
+        if (p.size() == 3 && p[1] == "vcf") {
+            if (!sample_track() || !has(vcf_params, p[2])) throw Error("bad target '" + path + "'");
+            t.param = "vcf " + p[2];
+            return t;
+        }
         if (p.size() == 2) {
-            if (p[1] != "gain" && (!t.track || (p[1] != "pan" && p[1] != "pitch")))
+            if (p[1] != "gain" && (!t.track || (p[1] != "pan" && p[1] != "pitch" && !(switches && (p[1] == "mute" || p[1] == "solo")))) && !(sample_track() && has(env_params, p[1])))
                 throw Error("bad target '" + path + "'");
             t.param = p[1];
             return t;
@@ -1215,7 +1371,7 @@ private:
         // track bass filter ... / master comp ... : the word names an fx of that track
         auto fx_word = [&](size_t owner, size_t word) {
             static const Args props = {"gain", "pan", "pitch", "mute", "unmute", "solo", "unsolo", "pattern", "bar",
-                                       "nudge", "choke", "free", "sample", "rename", "fx", "add", "rm", "step"};
+                                       "nudge", "ghost", "vcf", "choke", "attack", "decay", "sustain", "release", "tension", "envelope", "free", "sample", "rename", "fx", "add", "rm", "step"};
             if (a.size() <= word || std::find(props.begin(), props.end(), a[word]) != props.end()) return false;
             try {
                 return has_effect(chain(a[owner]), a[word]);
@@ -1266,7 +1422,7 @@ private:
             if (a.size() > 2) {
                 set_loop(bar_no(a[1]), bar_no(a[2]), out);
             } else {
-                int v = (int)value(need(a, 1, "bars"), model_.loop_bars());
+                int v = whole_value(need(a, 1, "bars"), model_.loop_bars(), "loop");
                 if (model_.song_view) {
                     set_loop(1, v, out);
                 } else {
@@ -1295,6 +1451,7 @@ private:
             out << "pattern " << model_.cur + 1 << " " << model_.patterns[model_.cur].name << "\n";
         } else if (c == "pattern") cmd_pattern(a, out);
         else if (c == "song") cmd_song(a, out);
+        else if (c == "auto") cmd_auto(a, out);
         else if (c == "master") {
             if (need(a, 1, "'gain' or 'fx'") != "gain") throw Error("usage: master gain <dB> | master fx ...");
             if (a.size() > 2) model_.master_db = (float)value(a[2], model_.master_db), edited_ = true;  // no value: show it
@@ -1517,6 +1674,200 @@ private:
         out << "song bars " << from << (to > from ? "-" + std::to_string(to) : "") << (set ? " = " + model_.patterns[pat].name : " emptied") << "\n";
     }
 
+    static double auto_bar(const std::string& s) {
+        char* end;
+        double b = std::strtod(s.c_str(), &end);
+        if (s.empty() || *end || b < 1 || b > MAX_SONG_BARS + 1)
+            throw Error("bad bar '" + s + "' (1.." + std::to_string(MAX_SONG_BARS + 1) + ", fractions allowed: 5.5)");
+        return b;
+    }
+
+    std::string auto_line(const AutoModel& a) {
+        std::string pts;
+        for (auto& p : a.points) pts += (pts.empty() ? "" : "  ") + fmt(p.bar) + ":" + fmt(p.value);
+        return "auto " + target_name(model_, a.target) + "  " + (a.step ? "step" : "linear") + "  " + (pts.empty() ? "(no points)" : pts);
+    }
+
+    // auto | auto <target> add|clear|shape <s>|set <bar> <value>|rm <bar>
+    void cmd_auto(const Args& a, std::ostream& out) {
+        if (a.size() == 1) {
+            if (model_.autos.empty()) out << "no automations\n";
+            for (auto& x : model_.autos) out << auto_line(x) << "\n";
+            return;
+        }
+        Args w(a.begin() + 1, a.end());
+        if (auto to = std::find_if(w.begin() + std::min<size_t>(2, w.size()), w.end(), [](auto& x) { return x == "to" || x == "copy"; }); to != w.end()) {  // (a target has two words at least)
+            bool copy = *to == "copy";
+            ModTarget from = parse_target(Args(w.begin(), to), true), dest = parse_target(Args(to + 1, w.end()), true);
+            if (dest.lfo) throw Error("LFO params cannot be automated");
+            auto it = std::find_if(model_.autos.begin(), model_.autos.end(), [&](auto& x) { return x.target == from; });
+            if (it == model_.autos.end()) throw Error("no automation on " + target_name(model_, from));
+            if (from == dest) throw Error("that is the target already");
+            if (std::any_of(model_.autos.begin(), model_.autos.end(), [&](auto& x) { return x.target == dest; }))
+                throw Error("there is already an automation on " + target_name(model_, dest));
+            auto [lo, hi, now] = target_range(dest);
+            AutoModel moved = *it;
+            moved.target = dest;
+            for (auto& p : moved.points) p.value = std::clamp(p.value, lo, hi);
+            if (copy) model_.autos.push_back(moved);
+            else *it = moved;
+            edited_ = true;
+            out << "auto " << target_name(model_, from) << (copy ? " copied to " : " now on ") << target_name(model_, dest) << "\n";
+            return;
+        }
+        auto at = [&](size_t n) { return w.size() > n ? w[w.size() - 1 - n] : std::string(); };  // from the end
+        std::string op = "show";
+        Args args;
+        if (w.size() > 3 && at(2) == "set") op = "set", args = {at(1), at(0)}, w.resize(w.size() - 3);
+        else if (w.size() > 2 && at(1) == "rm") op = "rm", args = {at(0)}, w.resize(w.size() - 2);
+        else if (w.size() > 2 && at(1) == "shape") op = "shape", args = {at(0)}, w.resize(w.size() - 2);
+        else if (w.size() > 1 && (at(0) == "add" || at(0) == "clear")) op = at(0), w.pop_back();
+        else if (w.size() > 1 && (at(0) == "set" || at(0) == "rm" || at(0) == "shape"))
+            throw Error("missing " + std::string(at(0) == "set" ? "<bar> <value>" : at(0) == "rm" ? "<bar>" : "linear|step") + " after " + at(0));
+        ModTarget target = parse_target(w, true);
+        if (target.lfo) throw Error("LFO params cannot be automated");
+        auto it = std::find_if(model_.autos.begin(), model_.autos.end(), [&](auto& x) { return x.target == target; });
+        std::string name = target_name(model_, target);
+        if (op == "show") {
+            if (it == model_.autos.end()) throw Error("no automation on " + name + " (auto " + name + " add)");
+            out << auto_line(*it) << "\n";
+            return;
+        }
+        if (op == "clear") {
+            if (it == model_.autos.end()) throw Error("no automation on " + name);
+            model_.autos.erase(it);
+            edited_ = true;
+            out << "auto " << name << " cleared\n";
+            return;
+        }
+        if (it == model_.autos.end()) {
+            if (op == "rm" || op == "shape") throw Error("no automation on " + name + " (auto " + name + " add)");
+            it = model_.autos.insert(model_.autos.end(), AutoModel{target, target.param == "mute" || target.param == "solo", {}});  // (an on/off value jumps)
+        } else if (op == "add") throw Error("there is already an automation on " + name);
+        edited_ = true;
+        if (op == "add") out << "auto " << name << " added\n";
+        else if (op == "shape") {
+            if (args[0] != "linear" && args[0] != "step") throw Error("shape: linear|step");
+            it->step = args[0] == "step";
+            out << "auto " << name << " " << args[0] << "\n";
+        } else if (op == "rm") {
+            double bar = auto_bar(args[0]);
+            if (!std::erase_if(it->points, [&](auto& p) { return p.bar == bar; })) throw Error("no point at bar " + fmt(bar) + " on " + name);
+            out << "auto " << name << " point at " << fmt(bar) << " removed\n";
+        } else {
+            double bar = auto_bar(args[0]);
+            auto [lo, hi, now] = target_range(target);
+            float val = std::clamp((float)value(args[1], now), lo, hi);
+            auto p = std::find_if(it->points.begin(), it->points.end(), [&](auto& x) { return x.bar == bar; });
+            if (p == it->points.end())
+                p = it->points.insert(std::upper_bound(it->points.begin(), it->points.end(), bar, [](double b, auto& x) { return b < x.bar; }), AutoPoint{bar, 0});
+            p->value = val;
+            out << "auto " << name << " bar " << fmt(bar) << " = " << fmt(val) << "\n";
+        }
+    }
+
+    // attack|decay|sustain|release <v> | envelope bypass [on|off] | tension attack|decay|release <v>, the word at a[at];
+    // `who` starts the reply ("kick", "kick vcf").
+    void set_envelope(Envelope& env, const std::string& who, const Args& a, size_t at, std::ostream& out) {
+        const std::string& prop = a[at];
+        if (prop == "envelope") {
+            if (need(a, at + 1, "bypass") != "bypass") throw Error("usage: track <track> " + std::string(who.find(' ') == std::string::npos ? "" : "vcf ") + "envelope bypass [on|off]");
+            env.bypass = a.size() < at + 3 || a[at + 2] == "on";
+            if (a.size() > at + 2 && a[at + 2] != "on" && a[at + 2] != "off") throw Error("bypass is on or off");
+            out << who << " envelope " << (env.bypass ? "bypassed" : "on") << "\n";
+        } else if (prop == "tension") {
+            const std::string& stage = need(a, at + 1, "attack|decay|release");
+            if (stage != "attack" && stage != "decay" && stage != "release") throw Error("tension is for attack, decay or release");
+            float& v = stage == "attack" ? env.attack_t : stage == "decay" ? env.decay_t : env.release_t;
+            v = (float)value(need(a, at + 2, "tension (-1..1)"), v);
+            if (v < -1 || v > 1) throw Error("tension out of range (-1..1)");
+            out << who << " " << stage << " tension " << fmt(v) << "\n";
+        } else {
+            float& v = prop == "attack" ? env.attack : prop == "decay" ? env.decay : prop == "sustain" ? env.sustain : env.release;
+            v = (float)value(need(a, at + 1, prop == "sustain" ? "level (0..1)" : "ms"), v);
+            if (prop == "sustain" ? v < 0 || v > 1 : v < 0 || v > 10000) throw Error(prop == "sustain" ? "sustain out of range (0..1)" : prop + " out of range (0..10000 ms)");
+            out << who << " " << prop << " " << fmt(v) << (prop == "sustain" ? "" : " ms") << "\n";
+        }
+    }
+
+    std::string vcf_line(const VoiceFilter& f) {
+        return f.type + "  cutoff " + fmt(f.cutoff) + " Hz  res " + fmt(f.res) + "  amount " + fmt(f.amount) + " oct  env attack " + fmt(f.env.attack) +
+               " decay " + fmt(f.env.decay) + " sustain " + fmt(f.env.sustain) + " release " + fmt(f.env.release) + (f.env.bypass ? " (bypassed)" : "");
+    }
+
+    // track <t> vcf [type|cutoff|res|amount <v> | attack|decay|sustain|release <v> | tension ... | envelope bypass]
+    void cmd_vcf(TrackModel& t, const Args& a, std::ostream& out) {
+        VoiceFilter& f = t.vcf;
+        if (a.size() == 3) {
+            edited_ = false;
+            out << t.name << " vcf  " << vcf_line(f) << "\n";
+            return;
+        }
+        const std::string& prop = a[3];
+        std::string who = t.name + " vcf";
+        if (prop == "type") {
+            const std::string& ty = need(a, 4, "off|lp|hp|bp");
+            if (ty != "off" && ty != "lp" && ty != "hp" && ty != "bp") throw Error("filter type: off lp hp bp");
+            f.type = ty;
+            out << who << " type " << ty << "\n";
+        } else if (prop == "cutoff" || prop == "res" || prop == "amount") {
+            float& v = prop == "cutoff" ? f.cutoff : prop == "res" ? f.res : f.amount;
+            float lo = prop == "cutoff" ? 20 : prop == "res" ? 0 : -8, hi = prop == "cutoff" ? 20000 : prop == "res" ? 1 : 8;
+            v = (float)value(need(a, 4, prop == "cutoff" ? "Hz" : prop == "res" ? "resonance (0..1)" : "octaves (-8..8)"), v);
+            if (v < lo || v > hi) throw Error(prop + " out of range (" + fmt(lo) + ".." + fmt(hi) + ")");
+            out << who << " " << prop << " " << fmt(v) << (prop == "cutoff" ? " Hz" : prop == "amount" ? " oct" : "") << "\n";
+        } else if (prop == "attack" || prop == "decay" || prop == "sustain" || prop == "release" || prop == "envelope" || prop == "tension") {
+            set_envelope(f.env, who, a, 3, out);
+        } else throw Error("unknown vcf property '" + prop + "' (type cutoff res amount attack decay sustain release tension envelope)");
+    }
+
+    std::string ghost_line(const TrackModel& t) {
+        std::string s = "vel " + fmt(t.ghost_vel, 1);
+        for (auto& g : t.ghost) s += "  " + lock_name(t, g.target) + " " + fmt(g.offset, 3);
+        return s;
+    }
+
+    // track <t> ghost [vel <percent> | <param> <offset> | <param> off | clear]
+    void cmd_ghost(TrackModel& t, const Args& a, std::ostream& out) {
+        if (a.size() == 3) {
+            edited_ = false;
+            out << t.name << " ghost  " << ghost_line(t) << "\n";
+            return;
+        }
+        if (a[3] == "clear") {
+            t.ghost.clear();
+            t.ghost_vel = TrackModel{}.ghost_vel;
+            out << t.name << " ghost cleared\n";
+            return;
+        }
+        Args words(a.begin() + 3, a.end());
+        std::string v = words.size() > 1 ? words.back() : "";
+        bool off = v == "off";
+        if (off || is_number(v)) words.pop_back();
+        else v.clear();
+        if (words.size() == 1 && words[0] == "vel") {
+            if (v.empty()) throw Error("missing offset for vel (percent points of the velocity, -100..100; default -35)");
+            t.ghost_vel = std::clamp((float)value(v, t.ghost_vel), -100.f, 100.f);
+            out << t.name << " ghost vel " << fmt(t.ghost_vel, 1) << "\n";
+            return;
+        }
+        words.insert(words.begin(), t.name);
+        ModTarget target = parse_target(words);
+        std::string name = lock_name(t, target);
+        if (off) {
+            if (!std::erase_if(t.ghost, [&](auto& g) { return g.target == target; })) throw Error("no ghost lock on " + name);
+            out << t.name << " ghost " << name << " removed\n";
+            return;
+        }
+        auto [lo, hi, now] = target_range(target);
+        if (v.empty()) throw Error("missing offset for " + name + " (added to the value while a ghost note sounds; range " + fmt(lo) + ".." + fmt(hi) + ")");
+        float off_by = std::clamp((float)value(v, 0), lo - hi, hi - lo);
+        auto it = std::find_if(t.ghost.begin(), t.ghost.end(), [&](auto& g) { return g.target == target; });
+        if (it == t.ghost.end()) it = t.ghost.insert(t.ghost.end(), GhostLock{target, 0});
+        it->offset = off_by;
+        out << t.name << " ghost " << name << " " << fmt(off_by, 3) << "\n";
+    }
+
     void cmd_track(const Args& args, std::ostream& out) {
         Args a = args;
         const std::string& sub = need(a, 1, "track name or 'add'");
@@ -1552,7 +1903,7 @@ private:
             return;
         }
         TrackModel& t = track(sub);
-        const std::string& prop = need(a, 2, "property (gain pan pitch mute unmute solo unsolo pattern bar step nudge choke free sample rename)");
+        const std::string& prop = need(a, 2, "property (gain pan pitch mute unmute solo unsolo pattern bar step nudge choke attack decay sustain release tension envelope free sample rename)");
         bool was_edited = edited_;
         edited_ = true;
         if ((prop == "gain" || prop == "pan" || prop == "pitch") && a.size() == 3) {  // no value: show it
@@ -1580,7 +1931,7 @@ private:
             out << t.name << (t.free ? " is free" : " follows the loop") << "\n";
         } else if (prop == "bar") {
             if (t.free) throw Error(t.name + " is a free track, it has no bars");
-            int n = (int)value(need(a, 3, "bar number"), 0);
+            int n = whole_value(need(a, 3, "bar number"), 0, "bar");
             if (n < 1 || n > model_.bars()) throw Error("bar outside the loop (1.." + std::to_string(model_.bars()) + ")");
             std::string text, err;
             for (size_t i = 4; i < a.size(); i++) text += a[i];
@@ -1657,6 +2008,8 @@ private:
             }
             std::sort(cur(t).locks.begin(), cur(t).locks.end(), [](auto& x, auto& y) { return x.step < y.step; });
             out << t.name << " step " << range << " " << name << " = " << fmt(val) << (cond.empty() ? "" : " {" + cond + "}") << "\n";
+        } else if (prop == "ghost") {
+            cmd_ghost(t, a, out);
         } else if (prop == "nudge") {
             cur(t).nudge.clear();
             for (size_t i = 3; i < a.size(); i++) {
@@ -1666,9 +2019,15 @@ private:
             }
             out << t.name << " nudge " << (cur(t).nudge.empty() ? "off" : join(cur(t).nudge)) << "\n";
         } else if (prop == "choke") {
-            t.choke = (int)value(need(a, 3, "group (0 = off)"), t.choke);
+            t.choke = whole_value(need(a, 3, "group (0 = off)"), t.choke, "choke");
             if (t.choke < 0 || t.choke > 99) throw Error("choke group out of range (0..99)");
             out << t.name << " choke " << (t.choke ? std::to_string(t.choke) : "off") << "\n";
+        } else if (prop == "attack" || prop == "decay" || prop == "sustain" || prop == "release" || prop == "envelope" || prop == "tension") {
+            if (t.kind != "sample") throw Error("track " + t.name + ": the envelope is for sample tracks");
+            set_envelope(t.env, t.name, a, 2, out);
+        } else if (prop == "vcf") {
+            if (t.kind != "sample") throw Error("track " + t.name + ": the voice filter is for sample tracks");
+            cmd_vcf(t, a, out);
         } else if (prop == "sample" && (a.size() == 3 || a[3] == "list")) {
             edited_ = was_edited;  // only shown
             list_samples(out);
@@ -1746,7 +2105,7 @@ private:
                 Args head(words.begin(), words.end() - 1);
                 try {
                     head = canonical_target(head);
-                    parse_target_exact(head, "");
+                    parse_target_exact(head, "", false);
                     amount = words.back(), words.pop_back();
                 } catch (AmbiguousFx&) {
                     throw;
@@ -1814,10 +2173,11 @@ private:
                 want = (float)value(v, cur);
                 f.synced.erase(k);
             }
-            float val = std::clamp(want, p.min, p.max);
+            float val = std::clamp(want, p.min, p.max), clamped = val;
+            if (p.flags & TB_PARAM_INT) val = std::round(val);
             f.params[k] = val;
             out << "  " << k << " = " << (note ? v + " (" + fmt(val) + " " + p.unit + " at " + fmt(model_.bpm) + " bpm)" : fmt(val) + " " + p.unit)
-                << (val != want ? " (clamped, range " + fmt(p.min) + ".." + fmt(p.max) + ")" : "") << "\n";
+                << (clamped != want ? " (clamped, range " + fmt(p.min) + ".." + fmt(p.max) + ")" : "") << "\n";
         }
     }
 
@@ -1838,6 +2198,8 @@ private:
             out << "change: " << (where == "master" ? "master " : "track " + where + " ") << op << " <param> <value> ...\n";
             return;
         }
+        bool on_fx = op != "add" && op != "rm" && op != "move" && op != "clear";
+        if (on_fx && a.size() > 3 && a[3] == "preset") return cmd_preset(c[effect(c, op)], a, out);
         if (a.size() == 4 && a[3] != "bypass" && a[3].find('=') == std::string::npos && op != "add" && op != "rm" && op != "move") {
             FxModel& f = c[effect(c, op)];  // a param without a value: show it
             PluginLib& pl = plugin(f.plugin);
@@ -1871,7 +2233,7 @@ private:
         } else if (op == "move") {
             size_t i = effect(c, need(a, 3, "effect"));
             keep_instrument(i);
-            size_t to = (size_t)std::clamp((int)value(need(a, 4, "position"), 0), 1 + inst, (int)c.size()) - 1;
+            size_t to = (size_t)std::clamp(whole_value(need(a, 4, "position"), 0, "position"), 1 + inst, (int)c.size()) - 1;
             FxModel f = c[i];
             c.erase(c.begin() + i);
             c.insert(c.begin() + to, f);
@@ -1888,6 +2250,50 @@ private:
         }
     }
 
+    // Names of a plugin's presets.
+    static std::vector<std::string> presets(const std::string& plugin) {
+        std::vector<std::string> r;
+        if (fs::is_directory(preset_dir(plugin)))
+            for (auto& e : fs::directory_iterator(preset_dir(plugin)))
+                if (e.path().extension() == ".pre") r.push_back(e.path().stem());
+        std::sort(r.begin(), r.end());
+        return r;
+    }
+
+    // fx <effect> preset [save <name> | load <preset>]: a preset is the effect's `param=value` list (as in the project file).
+    void cmd_preset(FxModel& f, const Args& a, std::ostream& out) {
+        if (a.size() == 4) {
+            auto all = presets(f.plugin);
+            for (auto& n : all) out << n << "\n";
+            if (all.empty()) out << "no presets for " << f.plugin << " (save one: fx <effect> preset save <name>)\n";
+            return;
+        }
+        const std::string& op = a[4];
+        const std::string& name = need(a, 5, op == "save" ? "name" : "preset");
+        if (a.size() > 6) throw Error("preset " + op + " takes one name");
+        if (name.find_first_of("/\\") != std::string::npos || name[0] == '.') throw Error("bad preset name '" + name + "'");
+        std::string path = preset_dir(f.plugin) + "/" + name + ".pre";
+        if (op == "save") {
+            fs::create_directories(preset_dir(f.plugin));
+            std::ofstream file(path);
+            for (auto& [k, v, unit] : ordered(f)) file << k << "=" << (f.synced.count(k) ? f.synced.at(k) : fmt(v, 4)) << "\n";
+            if (!file) throw Error("cannot write " + path);
+            out << f.plugin << " preset " << name << " saved\n";
+        } else if (op == "load") {
+            std::ifstream file(path);
+            if (!file) throw Error("no preset '" + name + "' for " + f.plugin + " (see: fx <effect> preset)");
+            Args words;
+            for (std::string w; file >> w;) words.push_back(w);
+            FxModel fresh = f;  // params the preset lacks go back to their defaults
+            fresh.params.clear();
+            fresh.synced.clear();
+            set_params(fresh, words, 0, out);
+            f = fresh;
+            edited_ = true;
+            out << f.plugin << " preset " << name << " loaded\n";
+        } else throw Error("unknown preset op '" + op + "', use save or load");
+    }
+
     static std::string range(const tb_param_info& p) {
         return fmt(p.min) + ".." + fmt(p.max) + " " + p.unit + ", default " + fmt(p.def);
     }
@@ -1900,7 +2306,7 @@ private:
             auto n = f->synced.find(p.id);
             out << " = " << (n != f->synced.end() ? n->second + " = " : "") << fmt(v == f->params.end() ? p.def : v->second);
         }
-        out << "  (" << p.name << ": " << range(p) << (p.flags & TB_PARAM_SYNC ? ", or a note value: 1/8 1/4d 1/8t" : "") << ")\n";
+        out << "  (" << p.name << ": " << range(p) << (p.flags & TB_PARAM_INT ? ", whole numbers" : "") << (p.flags & TB_PARAM_SYNC ? ", or a note value: 1/8 1/4d 1/8t" : "") << ")\n";
     }
 
     static void param_lines(PluginLib& pl, const FxModel* f, std::ostream& out) {
@@ -1921,9 +2327,7 @@ private:
             param_lines(pl, nullptr, out);
         } else if (op == "build") {
             Args names(a.begin() + 2, a.end());
-            if (names.empty())
-                for (auto& e : fs::directory_iterator(g_root + "/plugins"))
-                    if (e.path().extension() == ".cpp") names.push_back(e.path().stem());
+            if (names.empty()) names = plugin_names();
             for (auto& n : names) {
                 std::string log;
                 auto err = load_plugin(lib_, n, log);
@@ -1936,7 +2340,7 @@ private:
 
     void cmd_render(const Args& a, std::ostream& out) {
         std::string path = out_path(need(a, 1, "file.wav"));
-        int bars = a.size() > 2 ? (int)value(a[2], 0) : model_.loop_bars();
+        int bars = a.size() > 2 ? whole_value(a[2], 0, "render bars") : model_.loop_bars();
         if (bars < 1) throw Error("bars must be at least 1");
         if (edited_) {  // render what this batch produced
             auto err = rt_->sync(model_);
@@ -2037,9 +2441,19 @@ private:
                     << ",\"kind\":" << json_str(t.kind) << ",\"channel\":" << t.channel << ",\"root\":" << json_str(note_name(t.root))
                     << ",\"sample\":" << json_str(t.sample) << ",\"pattern\":" << json_str(cur(t).pattern)
                     << ",\"gain_db\":" << fmt(t.gain_db) << ",\"pan\":" << fmt(t.pan) << ",\"pitch\":" << fmt(t.pitch)
-                    << ",\"nudge\":[" << join(cur(t).nudge, ",") << "],\"choke\":" << t.choke << ",\"free\":" << (t.free ? "true" : "false")
+                    << ",\"nudge\":[" << join(cur(t).nudge, ",") << "],\"choke\":" << t.choke << ",\"envelope\":{\"attack\":" << fmt(t.env.attack) << ",\"decay\":" << fmt(t.env.decay)
+                    << ",\"sustain\":" << fmt(t.env.sustain) << ",\"release\":" << fmt(t.env.release) << ",\"attack_tension\":" << fmt(t.env.attack_t)
+                    << ",\"bypass\":" << (t.env.bypass ? "true" : "false") << ",\"decay_tension\":" << fmt(t.env.decay_t) << ",\"release_tension\":" << fmt(t.env.release_t) << "},\"free\":" << (t.free ? "true" : "false")
                     << ",\"mute\":" << (t.mute ? "true" : "false") << ",\"solo\":" << (t.solo ? "true" : "false")
-                    << ",\"peak_db\":" << db_json(rt_->track_peak(t.id)) << ",\"fx\":" << fx_json(t.fx) << ",\"locks\":[";
+                    << ",\"peak_db\":" << db_json(rt_->track_peak(t.id)) << ",\"fx\":" << fx_json(t.fx) << ",\"vcf\":{\"type\":" << json_str(t.vcf.type) << ",\"cutoff\":" << fmt(t.vcf.cutoff, 2) << ",\"res\":" << fmt(t.vcf.res, 3)
+                    << ",\"amount\":" << fmt(t.vcf.amount, 3) << ",\"envelope\":{\"attack\":" << fmt(t.vcf.env.attack) << ",\"decay\":" << fmt(t.vcf.env.decay)
+                    << ",\"sustain\":" << fmt(t.vcf.env.sustain) << ",\"release\":" << fmt(t.vcf.env.release) << ",\"attack_tension\":" << fmt(t.vcf.env.attack_t)
+                    << ",\"decay_tension\":" << fmt(t.vcf.env.decay_t) << ",\"release_tension\":" << fmt(t.vcf.env.release_t)
+                    << ",\"bypass\":" << (t.vcf.env.bypass ? "true" : "false") << "}}"
+                    << ",\"ghost\":{\"vel\":" << fmt(t.ghost_vel, 1) << ",\"locks\":[";
+                for (size_t j = 0; j < t.ghost.size(); j++)
+                    out << (j ? "," : "") << "{\"param\":" << json_str(lock_name(t, t.ghost[j].target)) << ",\"offset\":" << fmt(t.ghost[j].offset, 3) << "}";
+                out << "]},\"locks\":[";
                 for (size_t j = 0; j < cur(t).locks.size(); j++)
                     out << (j ? "," : "") << "{\"step\":" << cur(t).locks[j].step + 1 << ",\"param\":" << json_str(lock_name(t, cur(t).locks[j].target))
                         << ",\"value\":" << fmt(cur(t).locks[j].value, 4) << ",\"cond\":" << json_str(cur(t).locks[j].cond) << "}";
@@ -2059,6 +2473,15 @@ private:
                         << ",\"amount\":" << fmt(l.routes[j].amount, 4) << "}";
                 out << "]}";
             }
+            out << "],\"autos\":[";
+            for (size_t i = 0; i < model_.autos.size(); i++) {
+                auto& x = model_.autos[i];
+                out << (i ? "," : "") << "{\"target\":" << json_str(target_name(model_, x.target)) << ",\"shape\":\"" << (x.step ? "step" : "linear")
+                    << "\",\"points\":[";
+                for (size_t j = 0; j < x.points.size(); j++)
+                    out << (j ? "," : "") << "{\"bar\":" << fmt(x.points[j].bar, 4) << ",\"value\":" << fmt(x.points[j].value, 4) << "}";
+                out << "]}";
+            }
             out << "]}\n";
             return;
         }
@@ -2067,6 +2490,7 @@ private:
             << "  engine " << (backend_jack ? "jack" : "offline") << " " << (int)rt_->engine.sr << " Hz  "
             << (model_.song_view ? "song view" : "pattern view") << ", pattern " << model_.cur + 1 << " " << model_.patterns[model_.cur].name << "\n";
         if (!model_.song.empty()) cmd_song({"song"}, out);
+        for (auto& x : model_.autos) out << auto_line(x) << "\n";
         out << "master  gain " << fmt(model_.master_db, 1) << " dB  peak " << db_str(rt_->master_peak()) << " dB"
             << (rt_->master_peak() > 1 ? "  CLIP" : "") << "\n";
         for (size_t i = 0; i < model_.master_fx.size(); i++)
@@ -2083,6 +2507,8 @@ private:
                 << (cur(t).pattern.empty() ? "(empty)" : cur(t).pattern) << (cur(t).nudge.empty() ? "" : "  nudge " + join(cur(t).nudge)) << "\n";
             for (size_t j = 0; j < t.fx.size(); j++) out << "    fx " << j + 1 << " " << fx_line(t.fx[j]) << "\n";
             for (auto& l : cur(t).locks) out << "    step " << pos_str(l.step) << " " << lock_line(t, l) << "\n";
+            if (!t.ghost.empty() || t.ghost_vel != TrackModel{}.ghost_vel) out << "    ghost " << ghost_line(t) << "\n";
+            if (t.vcf.type != "off") out << "    vcf " << vcf_line(t.vcf) << "\n";
         }
         for (auto& l : model_.lfos) {
             out << "lfo " << l.name << "  " << l.shape << " " << l.rate << "  depth " << fmt(l.depth) << "  phase "
@@ -2126,9 +2552,32 @@ private:
             if (t.pan) o << "track " << t.name << " pan " << fmt(t.pan, 3) << "\n";
             if (t.pitch) o << "track " << t.name << " pitch " << fmt(t.pitch, 3) << "\n";
             if (t.choke) o << "track " << t.name << " choke " << t.choke << "\n";
+            if (t.env.attack) o << "track " << t.name << " attack " << fmt(t.env.attack) << "\n";
+            if (t.env.decay) o << "track " << t.name << " decay " << fmt(t.env.decay) << "\n";
+            if (t.env.sustain < 1) o << "track " << t.name << " sustain " << fmt(t.env.sustain, 3) << "\n";
+            if (t.env.release) o << "track " << t.name << " release " << fmt(t.env.release) << "\n";
+            if (t.env.bypass) o << "track " << t.name << " envelope bypass on\n";
+            if (t.env.attack_t) o << "track " << t.name << " tension attack " << fmt(t.env.attack_t, 3) << "\n";
+            if (t.env.decay_t) o << "track " << t.name << " tension decay " << fmt(t.env.decay_t, 3) << "\n";
+            if (t.env.release_t) o << "track " << t.name << " tension release " << fmt(t.env.release_t, 3) << "\n";
+            auto& f = t.vcf;
+            if (f.type != "off") o << "track " << t.name << " vcf type " << f.type << "\n";
+            if (f.cutoff != VoiceFilter{}.cutoff) o << "track " << t.name << " vcf cutoff " << fmt(f.cutoff, 2) << "\n";
+            if (f.res != VoiceFilter{}.res) o << "track " << t.name << " vcf res " << fmt(f.res, 3) << "\n";
+            if (f.amount) o << "track " << t.name << " vcf amount " << fmt(f.amount, 3) << "\n";
+            if (f.env.attack) o << "track " << t.name << " vcf attack " << fmt(f.env.attack) << "\n";
+            if (f.env.decay) o << "track " << t.name << " vcf decay " << fmt(f.env.decay) << "\n";
+            if (f.env.sustain < 1) o << "track " << t.name << " vcf sustain " << fmt(f.env.sustain, 3) << "\n";
+            if (f.env.release) o << "track " << t.name << " vcf release " << fmt(f.env.release) << "\n";
+            if (f.env.bypass) o << "track " << t.name << " vcf envelope bypass on\n";
+            if (f.env.attack_t) o << "track " << t.name << " vcf tension attack " << fmt(f.env.attack_t, 3) << "\n";
+            if (f.env.decay_t) o << "track " << t.name << " vcf tension decay " << fmt(f.env.decay_t, 3) << "\n";
+            if (f.env.release_t) o << "track " << t.name << " vcf tension release " << fmt(f.env.release_t, 3) << "\n";
             if (t.mute) o << "track " << t.name << " mute\n";
             if (t.solo) o << "track " << t.name << " solo\n";
             fx("track " + t.name, t.fx, t.kind == "synth");
+            if (t.ghost_vel != TrackModel{}.ghost_vel) o << "track " << t.name << " ghost vel " << fmt(t.ghost_vel, 1) << "\n";
+            for (auto& g : t.ghost) o << "track " << t.name << " ghost " << lock_name(t, g.target) << " " << fmt(g.offset, 4) << "\n";
             locks(t, 0);
         }
         for (size_t i = 1; i < model_.patterns.size(); i++) {
@@ -2155,6 +2604,12 @@ private:
         for (auto& l : model_.lfos)  // after all LFOs exist, routes may point at any of them
             for (auto& r : l.routes)
                 o << "lfo " << l.name << " to " << target_name(model_, r.target) << " " << fmt(r.amount, 4) << "\n";
+        for (auto& x : model_.autos) {
+            std::string name = target_name(model_, x.target);
+            o << "\nauto " << name << " add\n";
+            if (x.step) o << "auto " << name << " shape step\n";
+            for (auto& p : x.points) o << "auto " << name << " set " << fmt(p.bar, 4) << " " << fmt(p.value, 4) << "\n";
+        }
         return o.str();
     }
 
@@ -2208,8 +2663,208 @@ public:
     }
 
     // What the TUI's popup menus offer: samples, instruments or effects, with a description.
+    // Alt+Up/Down on a value in a menu: the next value as text, "" if it stays. `what`: "fx <owner> <position> <param>"
+    // or "lock <track number> <param words>" (then `now` is the lock's value, or NaN for the param's own),
+    // or "ghost <track number> <param words>|vel" (`now`: the offset).
+    // Params with a wide positive range (a cutoff) move by ratio, the others by 1/50 of the range. Shift snaps to round
+    // values, Ctrl+Alt moves finely.
+    std::string step_value(const std::string& what, double now, int dir, int grain) {
+        try {
+            std::istringstream in(what);
+            std::string kind;
+            in >> kind;
+            float lo, hi, cur;
+            bool whole = false;
+            if (kind == "fx") {
+                std::string owner, pos, param;
+                in >> owner >> pos >> param;
+                FxModel& f = chain(owner)[effect(chain(owner), pos)];
+                PluginLib& pl = plugin(f.plugin);
+                int i = pl.param_index(param);
+                if (i < 0 || f.synced.count(param)) return "";
+                auto& p = pl.desc->params[i];
+                whole = p.flags & TB_PARAM_INT;
+                lo = p.min, hi = p.max, cur = f.params.count(param) ? f.params.at(param) : p.def;
+            } else if (kind == "auto") {  // the rest is the target's name: "auto bass filter cutoff"
+                Args words;
+                for (std::string w; in >> w;) words.push_back(w);
+                ModTarget t = parse_target(words, true);
+                std::tie(lo, hi, cur) = target_range(t);
+                whole = t.param == "mute" || t.param == "solo";  // (an automation of a track: no fx)
+                if (!std::isnan(now)) cur = (float)now;
+            } else {
+                size_t n;
+                in >> n;
+                if (n < 1 || n > model_.tracks.size()) return "";
+                Args words{model_.tracks[n - 1].name};
+                for (std::string w; in >> w;) words.push_back(w);
+                if (kind == "ghost" && words.size() == 2 && words[1] == "vel") lo = -100, hi = 100, cur = 0;
+                else {
+                    std::tie(lo, hi, cur) = target_range(parse_target(words));
+                    if (kind == "ghost") lo = lo - hi, hi = -lo, cur = 0;  // an offset: as far as the param's range is wide
+                }
+                if (!std::isnan(now)) cur = (float)now;
+            }
+            double v;
+            if (whole) v = cur + dir * (grain > 0 ? std::max(1.0, std::round((hi - lo) / 10.0)) : 1);  // one voice, one bit; Shift: a tenth of the range
+            else if (lo > 0 && hi / lo >= 100) v = grain > 0 ? snap_ratio(cur, dir) : cur * std::pow(2.0, dir / (grain < 0 ? 48.0 : 12.0));
+            else if (grain > 0) {  // a round grid of about a tenth of the range: 1, 2 or 5 times a power of ten
+                double g = (hi - lo) / 10, e = std::pow(10, std::floor(std::log10(g))), m = g / e;
+                v = snap_step(cur, e * (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10), dir);
+            } else v = cur + dir * (hi - lo) / (grain < 0 ? 500 : 50);
+            v = std::clamp(v, (double)lo, (double)hi);
+            return v == cur ? "" : fmt(v, hi - lo < 10 ? 3 : 2);
+        } catch (Error&) {
+            return "";
+        }
+    }
+
+    // An effect's grid view in the TUI: the heading and a cell per param (value as the menus show it, but a unit only if it is
+    // short; `info`: the full name with description and range). No cells if no param has a group.
+    Tui::Grid fx_grid(const std::string& owner, const std::string& pos) {
+        Tui::Grid r;
+        try {
+            FxModel& f = chain(owner)[effect(chain(owner), pos)];
+            PluginLib& pl = plugin(f.plugin);
+            bool any = false;
+            for (int i = 0; i < pl.desc->num_params; i++) {
+                auto& p = pl.desc->params[i];
+                auto v = f.params.find(p.id);
+                auto n = f.synced.find(p.id);
+                any |= p.group != nullptr;
+                float now = v == f.params.end() ? p.def : v->second;
+                std::string unit = std::strlen(p.unit) <= 3 ? p.unit : "";  // (longer ones are hints or words like voices)
+                std::string value = n != f.synced.end() ? n->second : with_unit(fmt(now), std::strchr(p.unit, '=') ? "" : unit);
+                std::istringstream hint(p.unit);  // "0=off 1=on 2=select": show the word
+                for (std::string w; hint >> w;)
+                    if (size_t eq = w.find('='); eq != std::string::npos && std::atof(w.c_str()) == std::round(now)) value = w.substr(eq + 1);
+                r.cells.push_back({p.id, p.group ? p.group : "", value, std::string(p.id) + ": " + p.name + " (" + range(p) + ")"});
+            }
+            if (any && pl.desc->title) r.title = pl.desc->title;
+            if (any && pl.desc->group_active) {
+                std::vector<float> values;
+                for (int i = 0; i < pl.desc->num_params; i++) {
+                    auto v = f.params.find(pl.desc->params[i].id);
+                    values.push_back(v == f.params.end() ? pl.desc->params[i].def : v->second);
+                }
+                for (auto& c : r.cells)
+                    if (!r.active.count(c.group) && pl.desc->group_active(values.data(), c.group.c_str())) r.active.insert(c.group);
+            }
+            if (!any) r.cells.clear();
+        } catch (Error&) {
+            r.cells.clear();
+        }
+        return r;
+    }
+
+    // The range of an automation's target, by its name ("bass filter cutoff"): lowest and highest value.
+    std::pair<double, double> auto_range(const std::string& target) {
+        try {
+            std::istringstream in(target);
+            Args words;
+            for (std::string w; in >> w;) words.push_back(w);
+            auto [lo, hi, now] = target_range(parse_target(words, true));
+            return {lo, hi};
+        } catch (Error&) {
+            return {0, 1};
+        }
+    }
+
+    // The unit of the value step_value() works on ("" if none), same `what`.
+    std::string unit_for(const std::string& what) {
+        try {
+            std::istringstream in(what);
+            std::string kind;
+            in >> kind;
+            if (kind == "fx") {
+                std::string owner, pos, param;
+                in >> owner >> pos >> param;
+                FxModel& f = chain(owner)[effect(chain(owner), pos)];
+                PluginLib& pl = plugin(f.plugin);
+                int i = pl.param_index(param);
+                return i < 0 ? "" : pl.desc->params[i].unit;
+            }
+            if (kind == "auto") {
+                Args words;
+                for (std::string w; in >> w;) words.push_back(w);
+                return unit_of(parse_target(words, true));
+            }
+            size_t n;
+            in >> n;
+            if (n < 1 || n > model_.tracks.size()) return "";
+            Args words{model_.tracks[n - 1].name};
+            for (std::string w; in >> w;) words.push_back(w);
+            if (kind == "ghost" && words.size() == 2 && words[1] == "vel") return "%";
+            return unit_of(parse_target(words));
+        } catch (Error&) {
+            return "";
+        }
+    }
+
+    // The default of the value step_value() works on, as text ("" if there is none), same `what`.
+    std::string default_for(const std::string& what) {
+        try {
+            std::istringstream in(what);
+            std::string kind;
+            in >> kind;
+            if (kind == "fx") {
+                std::string owner, pos, param;
+                in >> owner >> pos >> param;
+                FxModel& f = chain(owner)[effect(chain(owner), pos)];
+                PluginLib& pl = plugin(f.plugin);
+                int i = pl.param_index(param);
+                return i < 0 ? "" : fmt(pl.desc->params[i].def);
+            }
+            size_t n;
+            in >> n;
+            if (n < 1 || n > model_.tracks.size()) return "";
+            Args words{model_.tracks[n - 1].name};
+            for (std::string w; in >> w;) words.push_back(w);
+            if (kind == "ghost") return "0";
+            ModTarget t = parse_target(words);
+            if (t.fx) {
+                for (auto& f : t.track ? model_.tracks[n - 1].fx : model_.master_fx)
+                    if (f.id == t.fx) {
+                        auto& pl = plugin(f.plugin);
+                        return fmt(pl.desc->params[pl.param_index(t.param)].def);
+                    }
+                return "";
+            }
+            const std::string& p = t.param;
+            TrackModel d;
+            if (p == "gain") return fmt(d.gain_db);
+            if (p == "pan") return fmt(d.pan);
+            if (p == "pitch") return fmt(d.pitch);
+            Envelope e;
+            VoiceFilter v;
+            if (p == "attack") return fmt(e.attack);
+            if (p == "decay") return fmt(e.decay);
+            if (p == "sustain") return fmt(e.sustain);
+            if (p == "release") return fmt(e.release);
+            if (p == "vcf cutoff") return fmt(v.cutoff);
+            if (p == "vcf res") return fmt(v.res);
+            if (p == "vcf amount") return fmt(v.amount);
+            if (p == "vcf attack") return fmt(v.env.attack);
+            if (p == "vcf decay") return fmt(v.env.decay);
+            if (p == "vcf sustain") return fmt(v.env.sustain);
+            if (p == "vcf release") return fmt(v.env.release);
+            if (p == "vcf type") return fmt(vcf_type_index(v.type));
+            return "";
+        } catch (Error&) {
+            return "";
+        }
+    }
+
     Items choices(const std::string& kind) {
         Items r;
+        if (kind == "automation") {  // what `auto <target> add` can still take: not the LFOs' params, not what has one already
+            for (auto& [name, info] : all_targets(true)) {
+                bool lfo = std::any_of(model_.lfos.begin(), model_.lfos.end(), [&](auto& l) { return name.starts_with(l.name + " "); });
+                bool has = std::any_of(model_.autos.begin(), model_.autos.end(), [&](auto& x) { return target_name(model_, x.target) == name; });
+                if (!lfo && !has) r.emplace_back(name, info);
+            }
+            return r;
+        }
         if (kind == "sample") {  // names without the extension where that is unambiguous
             auto files = sample_files();
             for (auto& f : files) r.emplace_back(sample_label(f, files), "");
@@ -2223,6 +2878,16 @@ public:
                 if (target.starts_with(name + " ")) r.emplace_back(target.substr(name.size() + 1), info);
             return r;
         }
+        if (kind.starts_with("preset ")) {  // "preset <track number|master> <position>": the presets of that effect's plugin
+            std::istringstream in(kind.substr(7));
+            std::string owner, pos;
+            in >> owner >> pos;
+            try {
+                for (auto& n : presets(chain(owner)[effect(chain(owner), pos)].plugin)) r.emplace_back(n, "");
+            } catch (Error&) {
+            }
+            return r;
+        }
         if (kind.starts_with("fx ")) {  // "fx <track number|master> <position>": the effect's params with value and range
             std::istringstream in(kind.substr(3));
             std::string owner, pos;
@@ -2234,7 +2899,7 @@ public:
                     auto& p = pl.desc->params[i];
                     auto v = f.params.find(p.id);
                     auto n = f.synced.find(p.id);
-                    r.emplace_back(p.id, "= " + (n != f.synced.end() ? n->second : fmt(v == f.params.end() ? p.def : v->second)) + "  (" + p.name + ": " + range(p) + ")");
+                    r.emplace_back(p.id, "= " + (n != f.synced.end() ? n->second : with_unit(fmt(v == f.params.end() ? p.def : v->second), p.unit)) + "  (" + p.name + ": " + range(p) + ")");
                 }
             } catch (Error&) {
             }
@@ -2423,6 +3088,11 @@ int main(int argc, char** argv) {
         if (isatty(0) && isatty(1)) {
             tui = std::make_unique<Tui>();
             tui->choices = [&d](const std::string& kind) { return d.choices(kind); };
+            tui->default_for = [&d](const std::string& what) { return d.default_for(what); };
+            tui->unit_for = [&d](const std::string& what) { return d.unit_for(what); };
+            tui->auto_range = [&d](const std::string& target) { return d.auto_range(target); };
+            tui->fx_grid = [&d](const std::string& owner, const std::string& pos) { return d.fx_grid(owner, pos); };
+            tui->step_value = [&d](const std::string& what, double now, int dir, int grain) { return d.step_value(what, now, dir, grain); };
             tui->log(notes, ok ? Tui::INFO : Tui::ERROR);
         } else {
             std::cerr << notes;

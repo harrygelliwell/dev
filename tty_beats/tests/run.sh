@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds a private copy of the tree and runs the tests against it, so build/ (and a tbd
-# running from it) stays untouched. Usage: tests/run.sh [unittest args, e.g. -k lfo]
+# running from it) stays untouched. Usage: tests/run.sh [unittest args, e.g. -k lfo]; without args all tests run in parallel
 set -e
 cd "$(dirname "$0")/.."
 stage=${TB_ROOT:-${TMPDIR:-/tmp}/tty_beats_stage}
@@ -12,4 +12,5 @@ export TB_ROOT="$stage"
 make -s -C "$stage" build/unit
 "$stage/build/unit"
 cd "$stage/tests"
+if [ $# -eq 0 ]; then exec python3 parallel.py; fi
 exec python3 -m unittest discover -s . -t . "$@"

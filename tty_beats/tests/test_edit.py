@@ -93,6 +93,18 @@ class Steps(TbTest):
         self.ok("track k step 9 x~20")
         self.assertEqual(len(self.render()[0].onsets()), 3)
 
+    def test_a_nudge_does_not_swallow_the_velocity_step_behind_it(self):
+        self.ok("track k pattern x3...")
+        self.ok("track k step 1 x~1")
+        self.assertIn("3...", self.ok("track k pattern"))
+        self.assertEqual(self.ok("track k step 2").split()[-1], "3")
+
+    def test_counts_take_whole_numbers(self):
+        self.assertIn("whole numbers", self.err("loop 2.7"))
+        self.assertIn("whole numbers", self.err("render x.wav 1.5"))
+        self.assertIn("whole numbers", self.err("track k choke 1.5"))
+        self.assertIn("loop 3 bars", self.ok("loop 3"))
+
     def test_a_step_can_be_cleared(self):
         self.ok("track k step 5 x ; track k step 9 x")
         self.ok("track k step 5 .")

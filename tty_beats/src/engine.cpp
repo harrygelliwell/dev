@@ -135,13 +135,14 @@ std::vector<Step> parse_pattern(const std::string& p, std::string& err) {
     for (auto& text : pattern_steps(p)) {
         Step st;
         char c = text[0];
-        if (c == '.' || c == '-' || c == '_') st.vel = 0;
+        if (c == '.' || c == '-') st.vel = 0;
+        else if (c == '_') st.silent = true;
         else if (c == 'x') st.vel = 0.75f;
         else if (c == 'X') st.vel = 1.f;
-        else if (c == 'o') st.vel = 0.4f;
+        else if (c == 'o') st.vel = 0.75f, st.ghost = true;
         else if (c >= '1' && c <= '9') st.vel = (c - '0') / 9.f;
         else {
-            err = std::string("bad pattern char '") + c + "' (use . x X o 1-9, spaces and | are ignored)";
+            err = std::string("bad pattern char '") + c + "' (use . x X o _ 1-9, spaces and | are ignored)";
             return {};
         }
         // char :notes? ~nudge? {cond}? [n]? {cond}? (length)?  - a {cond} after [n] belongs to the repeat
@@ -357,14 +358,18 @@ void Engine::fire(Snapshot& s, TrackRT& t, bool next) {
         count = loops * ((s.hi - s.lo - c + len - 1) / len) + in_loop / len + 1;
     }
     const Step* st = &pat->steps[idx];
-    if (st->vel <= 0 || !passes(st->cond, count)) return;
-    for (auto& p : t.pats)  // the previous hit's locks end here
+    if ((st->vel <= 0 && !st->silent) || !passes(st->cond, count)) return;
+    for (auto& g : t.ghost)  // the previous hit's locks end here, the ghost's first
+        if (g.on) *g.base = g.orig, g.on = false;
+    for (auto& p : t.pats)
         for (auto& l : p.locks)
             if (l.on) *l.base = l.orig, l.on = false;
     for (auto& l : pat->locks)
         if (l.step == idx && passes(l.cond, count)) *l.base = l.value, l.on = true;
+    if (st->ghost)  // on top of the step's own locks
+        for (auto& g : t.ghost) g.orig = *g.base, *g.base += g.offset, g.on = true;
     hit(s, t, *st);
-    if (st->repeats > 1 && passes(st->repeat_cond, count)) {
+    if (st->repeats > 1 && !st->silent && passes(st->repeat_cond, count)) {
         TrackState& ts = *t.st;
         ts.repeats_left = st->repeats - 1;
         ts.repeat_dt = 1.0 / st->repeats;
@@ -374,20 +379,25 @@ void Engine::fire(Snapshot& s, TrackRT& t, bool next) {
     }
 }
 
+// A synth track whose instrument takes the pitch as it is (see tb_plugin.pitch).
+static bool continuous_pitch(const TrackRT& t) { return t.kind == SYNTH && !t.fx.empty() && t.fx[0].fx->lib->desc->pitch; }
+
 // A hit plays the step's notes (the root if it names none): sample voices at the
 // notes' pitches, or note-ons that last until the track's next note or the step's length.
 void Engine::hit(Snapshot& s, TrackRT& t, const Step& step) {
     for (int i : t.triggers) restart(*s.lfos[i].st);  // also from muted or sample-less tracks
+    float vel = step.ghost ? std::clamp(step.vel + t.ghost_vel, 0.01f, 1.f) : step.vel;
     const int* notes = step.notes.empty() ? &t.root : step.notes.data();
     size_t count = step.notes.empty() ? 1 : step.notes.size();
     if (t.kind != SAMPLE) {
         notes_off(t);
+        if (step.silent) return;
         if (t.kind == MIDI && !t.audible) return;  // mute and solo cannot work through the gain here
-        int transpose = (int)std::lround(t.pitch + t.mod_pitch);
+        int transpose = continuous_pitch(t) ? 0 : (int)std::lround(t.pitch + t.mod_pitch);
         TrackState& ts = *t.st;
         for (size_t k = 0; k < count; k++) {
             int n = std::clamp(notes[k] + transpose, 0, 127);
-            note(t, n, step.vel);
+            note(t, n, vel);
             ts.held[ts.nheld++] = n;
         }
         ts.held_channel = t.channel;
@@ -401,13 +411,14 @@ void Engine::hit(Snapshot& s, TrackRT& t, const Step& step) {
             if (o.choke == t.choke)
                 for (auto& v : o.st->voices)
                     if (v.s && !v.release) v.release = CHOKE_FADE;
+    if (step.silent) return;
     for (size_t k = 0; k < count; k++) {
         Voice* best = nullptr;
         for (auto& v : t.st->voices) {
             if (!v.s) { best = &v; break; }
             if (!best || v.pos > best->pos) best = &v;  // steal the oldest
         }
-        *best = {t.sample.get(), 0, step.vel, 0, std::pow(2.0, (notes[k] - t.root) / 12.0)};
+        *best = {t.sample.get(), 0, vel, 0, std::pow(2.0, (notes[k] - t.root) / 12.0)};
     }
 }
 
@@ -452,8 +463,27 @@ static void track_gains(TrackRT& t) {
     t.rate = std::pow(2.f, (t.pitch + t.mod_pitch) / 12.f);
 }
 
+// The automation's value at `pos` (steps).
+static float auto_value(const AutoRT& a, double pos) {
+    size_t i = std::upper_bound(a.pos.begin(), a.pos.end(), pos) - a.pos.begin();  // first point after pos
+    if (i == 0) return a.value.front();
+    if (i == a.pos.size() || a.step) return a.value[i - 1];
+    return a.value[i - 1] + (a.value[i] - a.value[i - 1]) * (float)((pos - a.pos[i - 1]) / (a.pos[i] - a.pos[i - 1]));
+}
+
 // LFO -> LFO routes use the previous block's values, so the order of LFOs never matters.
 void Engine::update_mods(Snapshot& s, int n) {
+    if (s.song && !s.autos.empty()) {  // the base values; locks sound over them, LFOs add on top
+        double pos = step_ + frac_ + (s.playing ? 0.5 * n / (sr * 60.0 / s.bpm / 4.0) : 0);
+        for (auto& a : s.autos) *a.base = auto_value(a, pos);
+        for (auto& t : s.tracks)
+            for (auto& p : t.pats)
+                for (auto& l : p.locks)
+                    if (l.on) *l.base = l.value;
+        for (auto& t : s.tracks)  // the ghost's offset again, on the bases the automation just set
+            for (auto& g : t.ghost)
+                if (g.on && std::any_of(s.autos.begin(), s.autos.end(), [&](auto& a) { return a.base == g.base; })) *g.base += g.offset;
+    }
     for (auto& m : s.mods) *m.acc = 0;
     for (auto& m : s.mods)
         if (m.to_lfo) *m.acc += s.lfos[m.lfo].st->value * m.amount;
@@ -492,6 +522,7 @@ void Engine::update_mods(Snapshot& s, int n) {
             for (size_t i = 0; i < f.params.size(); i++) {
                 auto& p = f.fx->lib->desc->params[i];
                 float v = std::clamp(f.params[i] + f.mod[i], p.min, p.max);
+                if (p.flags & TB_PARAM_INT) v = std::round(v);
                 if (f.fx->applied[i] != v) {
                     f.fx->lib->desc->set_param(f.fx->inst, (int)i, v);
                     f.fx->applied[i] = v;
@@ -499,8 +530,32 @@ void Engine::update_mods(Snapshot& s, int n) {
             }
         }
     };
+    bool any_solo = std::any_of(s.tracks.begin(), s.tracks.end(), [](auto& t) { return t.solo > 0.5f; });
     for (auto& t : s.tracks) {
+        t.audible = t.mute <= 0.5f && (!any_solo || t.solo > 0.5f);
+        if (t.kind == SAMPLE) {
+            auto ms = [](float v) { return std::clamp(v, 0.f, 10000.f); };
+            auto unit = [](float v) { return std::clamp(v, 0.f, 1.f); };
+            t.env_now = t.env;
+            t.env_now.attack = ms(t.env.attack + t.mod_env[0]);
+            t.env_now.decay = ms(t.env.decay + t.mod_env[1]);
+            t.env_now.sustain = unit(t.env.sustain + t.mod_env[2]);
+            t.env_now.release = ms(t.env.release + t.mod_env[3]);
+            t.vcf_now = t.vcf;
+            t.vcf_now.cutoff = std::clamp(t.vcf.cutoff + t.mod_vcf[0], 20.f, 20000.f);
+            t.vcf_now.res = unit(t.vcf.res + t.mod_vcf[1]);
+            t.vcf_now.amount = std::clamp(t.vcf.amount + t.mod_vcf[2], -8.f, 8.f);
+            t.vcf_now.env.attack = ms(t.vcf.env.attack + t.mod_vcf[3]);
+            t.vcf_now.env.decay = ms(t.vcf.env.decay + t.mod_vcf[4]);
+            t.vcf_now.env.sustain = unit(t.vcf.env.sustain + t.mod_vcf[5]);
+            t.vcf_now.env.release = ms(t.vcf.env.release + t.mod_vcf[6]);
+            t.vcf_now.mode = std::clamp(std::round(t.vcf.mode + t.mod_vcf[7]), 0.f, 3.f);
+        }
         track_gains(t);
+        if (continuous_pitch(t) && t.fx[0].fx->pitch != t.pitch + t.mod_pitch) {
+            t.fx[0].fx->pitch = t.pitch + t.mod_pitch;
+            t.fx[0].fx->lib->desc->pitch(t.fx[0].fx->inst, t.fx[0].fx->pitch);
+        }
         apply(t.fx);
     }
     apply(s.master_fx);
@@ -551,42 +606,80 @@ double Engine::fire_due(Snapshot& s) {
 }
 
 // Adds a voice into L/R over [a, b); clears v.s when the sample (or a choke fade) ends.
-static void render_voice(Voice& v, double rate, float* L, float* R, int a, int b) {
+// A state variable filter (trapezoidal), one channel: returns the output of `mode`.
+struct Svf {
+    float a1 = 0, a2 = 0, a3 = 0, k = 1;
+    int mode = VCF_LP;
+    void set(float cutoff, float res, int m, float srate) {
+        float g = std::tan((float)M_PI * std::min(cutoff, 0.45f * srate) / srate);
+        k = 1 / (0.707f * std::pow(28.f, res));  // res 0: no peak, 1: Q of about 20
+        a1 = 1 / (1 + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+        mode = m;
+    }
+    float run(float x, float* z) const {
+        float v3 = x - z[1], v1 = a1 * z[0] + a2 * v3, v2 = z[1] + a2 * z[0] + a3 * v3;
+        z[0] = 2 * v1 - z[0];
+        z[1] = 2 * v2 - z[1];
+        return mode == VCF_LP ? v2 : mode == VCF_BP ? v1 : x - k * v1 - v2;
+    }
+};
+
+static void render_voice(Voice& v, double rate, float* L, float* R, int a, int b, const Envelope* env = nullptr, float srate = 48000,
+                         const VcfRT* vcf = nullptr) {
     if (!v.s) return;
     const auto& sl = v.s->L;
     const auto& sr = v.s->R;
     size_t len = sl.size();
+    Svf svf;
     for (int i = a; i < b; i++) {
         size_t idx = (size_t)v.pos;
         if (idx + 1 >= len) { v.s = nullptr; return; }
         float fr = (float)(v.pos - idx), g = v.gain;
         if (v.release) g *= (float)v.release / CHOKE_FADE;
-        L[i] += (sl[idx] + (sl[idx + 1] - sl[idx]) * fr) * g;
-        R[i] += (sr[idx] + (sr[idx + 1] - sr[idx]) * fr) * g;
+        if (env) g *= env->level(v.age * 1000 / srate, (len - 1 - v.pos) / rate * 1000 / srate);
+        if (vcf && ((i - a) & 7) == 0) {  // the cutoff follows the envelope every 8 samples
+            double lvl = vcf->env.bypass ? 0 : vcf->env.level(v.age * 1000 / srate, (len - 1 - v.pos) / rate * 1000 / srate);
+            svf.set(vcf->cutoff * (float)std::pow(2.0, vcf->amount * lvl), vcf->res, (int)vcf->mode, srate);
+        }
+        v.age++;
+        float xl = sl[idx] + (sl[idx + 1] - sl[idx]) * fr, xr = sr[idx] + (sr[idx + 1] - sr[idx]) * fr;
+        if (vcf) xl = svf.run(xl, v.z), xr = svf.run(xr, v.z + 2);
+        L[i] += xl * g;
+        R[i] += xr * g;
         v.pos += rate;
         if (v.release && --v.release == 0) { v.s = nullptr; return; }
     }
 }
 
 // Sample voices, or a synth track's instrument (its input is the silent buf[2..3]).
-static void render_voices(TrackRT& t, int a, int b) {
+static void render_voices(TrackRT& t, int a, int b, float sr, const tb_time& tm) {
     TrackState& st = *t.st;
     if (t.kind == SYNTH && !t.fx.empty()) {
+        if (auto* d = t.fx[0].fx->lib->desc; d->time) {
+            tb_time at = tm;
+            if (at.playing) at.beat += a * at.bpm / 60 / sr;  // (the instrument is called for parts of the block)
+            d->time(t.fx[0].fx->inst, &at);
+        }
         const float* in[2] = {st.buf[2].data() + a, st.buf[3].data() + a};
         float* out[2] = {st.buf[0].data() + a, st.buf[1].data() + a};
         t.fx[0].fx->lib->desc->process(t.fx[0].fx->inst, in, out, b - a);
         return;
     }
-    for (auto& v : st.voices) render_voice(v, t.rate * v.rate, st.buf[0].data(), st.buf[1].data(), a, b);
+    for (auto& v : st.voices)
+        render_voice(v, t.rate * v.rate, st.buf[0].data(), st.buf[1].data(), a, b, t.env_now.neutral() ? nullptr : &t.env_now, sr,
+                     (int)t.vcf_now.mode == VCF_OFF ? nullptr : &t.vcf_now);
 }
 
 // Runs a chain (from `first`, after an instrument) on st.buf[0..1]; returns the result channels.
-static void run_chain(std::vector<FxRT>& chain, TrackState& st, int n, float*& L, float*& R, size_t first = 0) {
+static void run_chain(std::vector<FxRT>& chain, TrackState& st, int n, float*& L, float*& R, const tb_time& tm, size_t first = 0) {
     float* src[2] = {st.buf[0].data(), st.buf[1].data()};
     float* dst[2] = {st.buf[2].data(), st.buf[3].data()};
     for (size_t i = first; i < chain.size(); i++) {
         auto& f = chain[i];
         if (f.bypass) continue;
+        if (f.fx->lib->desc->time) f.fx->lib->desc->time(f.fx->inst, &tm);
         f.fx->lib->desc->process(f.fx->inst, src, dst, n);
         std::swap(src[0], dst[0]);
         std::swap(src[1], dst[1]);
@@ -612,6 +705,7 @@ void Engine::process_block(Snapshot& s, float* outL, float* outR, int n) {
     for (auto& t : s.tracks)
         for (auto& b : t.st->buf) std::fill_n(b.data(), n, 0.f);
     int block_frame = frame_;
+    tb_time tm{(step_ - s.lo + frac_) / 4.0, s.bpm, s.playing};  // where the plugins are
 
     double step_len = sr * 60.0 / s.bpm / 4.0;
     for (int off = 0; off < n;) {
@@ -621,7 +715,7 @@ void Engine::process_block(Snapshot& s, float* outL, float* outR, int n) {
             double due = fire_due(s);
             chunk = std::min(chunk, std::max(1, (int)std::ceil((due - frac_) * step_len)));
         }
-        for (auto& t : s.tracks) render_voices(t, off, off + chunk);
+        for (auto& t : s.tracks) render_voices(t, off, off + chunk, sr, tm);
         if (s.playing) {
             frac_ += chunk / step_len;
             if (frac_ >= 1) {
@@ -642,7 +736,7 @@ void Engine::process_block(Snapshot& s, float* outL, float* outR, int n) {
     std::fill_n(m.buf[1].data(), n, 0.f);
     for (auto& t : s.tracks) {
         float *L, *R;
-        run_chain(t.fx, *t.st, n, L, R, t.kind == SYNTH);
+        run_chain(t.fx, *t.st, n, L, R, tm, t.kind == SYNTH);
         float gl = t.st->gl, gr = t.st->gr;
         float dl = (t.gl - gl) / n, dr = (t.gr - gr) / n;
         for (int i = 0; i < n; i++) {
@@ -659,7 +753,7 @@ void Engine::process_block(Snapshot& s, float* outL, float* outR, int n) {
     }
 
     float *L, *R;
-    run_chain(s.master_fx, m, n, L, R);
+    run_chain(s.master_fx, m, n, L, R, tm);
     float g = m.gl, dg = (s.master_gain - g) / n;
     for (int i = 0; i < n; i++) {
         g += dg;
@@ -737,7 +831,7 @@ std::string Runtime::build_fx(const std::vector<FxModel>& in, double bpm, std::v
             auto v = f.params.find(p.id);
             float x = v == f.params.end() ? p.def : v->second;
             if (auto n = f.synced.find(p.id); n != f.synced.end()) rate_value(n->second, p.unit, bpm, x);
-            rt.params.push_back(std::clamp(x, p.min, p.max));
+            rt.params.push_back((p.flags & TB_PARAM_INT) ? std::round(std::clamp(x, p.min, p.max)) : std::clamp(x, p.min, p.max));
         }
         rt.mod.assign(rt.params.size(), 0.f);
         out.push_back(std::move(rt));
@@ -778,10 +872,24 @@ static float* param_slot(const Model& m, Snapshot& s, const ModTarget& t, bool b
         f.modulated = true;  // applied every block
         return base ? &f.params[p] : &f.mod[p];
     }
+    if (tr && tr->kind == SAMPLE) {  // the envelopes and the voice filter
+        static const char* env[] = {"attack", "decay", "sustain", "release"};
+        static const char* vcf[] = {"vcf cutoff", "vcf res", "vcf amount", "vcf attack", "vcf decay", "vcf sustain", "vcf release", "vcf type"};
+        Envelope& e = tr->env;
+        float* env_base[] = {&e.attack, &e.decay, &e.sustain, &e.release};
+        VcfRT& f = tr->vcf;
+        float* vcf_base[] = {&f.cutoff, &f.res, &f.amount, &f.env.attack, &f.env.decay, &f.env.sustain, &f.env.release, &f.mode};
+        for (int i = 0; i < 4; i++)
+            if (t.param == env[i]) return base ? env_base[i] : &tr->mod_env[i];
+        for (int i = 0; i < 8; i++)
+            if (t.param == vcf[i]) return base ? vcf_base[i] : &tr->mod_vcf[i];
+    }
     if (tr) {
         if (t.param == "gain") return base ? &tr->gain_db : &tr->mod_gain;
         if (t.param == "pan") return base ? &tr->pan : &tr->mod_pan;
         if (t.param == "pitch") return base ? &tr->pitch : &tr->mod_pitch;
+        if (t.param == "mute" && base) return &tr->mute;  // (only automation reaches these)
+        if (t.param == "solo" && base) return &tr->solo;
         return nullptr;
     }
     return t.param == "gain" ? (base ? &s.master_db : &s.mod_master) : nullptr;
@@ -838,9 +946,14 @@ std::string Runtime::sync(const Model& m) {
         rt.gain_db = t.gain_db;
         rt.pan = t.pan;
         rt.pitch = t.pitch;
+        rt.mute = t.mute, rt.solo = t.solo;
         rt.audible = !t.mute && (!any_solo || t.solo);
         track_gains(rt);
         rt.choke = t.choke;
+        rt.env = rt.env_now = t.env;
+        rt.vcf.mode = (float)vcf_type_index(t.vcf.type);
+        rt.vcf.cutoff = t.vcf.cutoff, rt.vcf.res = t.vcf.res, rt.vcf.amount = t.vcf.amount, rt.vcf.env = t.vcf.env;
+        rt.vcf_now = rt.vcf;
         rt.free = t.free;
         if (fresh) {  // start at the target gain instead of fading in
             st->gl = rt.gl;
@@ -891,6 +1004,20 @@ std::string Runtime::sync(const Model& m) {
                 float* base = param_slot(m, *s, l.target, true);
                 if (base && (l.cond.empty() || parse_cond(l.cond, c))) s->tracks[j].pats[i].locks.push_back({l.step, base, l.value, *base, c});
             }
+
+    for (auto& a : m.autos) {
+        float* base = param_slot(m, *s, a.target, true);
+        if (!base || a.points.empty()) continue;
+        AutoRT rt{base, a.step, {}, {}};
+        for (auto& p : a.points) rt.pos.push_back((p.bar - 1) * STEPS_PER_BAR), rt.value.push_back(p.value);
+        s->autos.push_back(std::move(rt));
+    }
+
+    for (size_t j = 0; j < m.tracks.size(); j++) {
+        s->tracks[j].ghost_vel = m.tracks[j].ghost_vel / 100;
+        for (auto& g : m.tracks[j].ghost)
+            if (float* base = param_slot(m, *s, g.target, true)) s->tracks[j].ghost.push_back({base, g.offset, *base});
+    }
 
     // Dropped objects stay alive through the snapshots that still use them.
     tracks_ = std::move(keep_tracks);

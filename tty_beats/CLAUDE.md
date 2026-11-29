@@ -28,9 +28,9 @@ Loop-Produktion im Terminal: `tbd` (Engine + TUI) läuft im Terminal des Users, 
 
 ## Entwicklung
 
-- Bedienung der TUI: Strg = Auswahl, Shift = weit springen bzw. Multiplikator, Alt = Repeat (hoch/runter) und Microtiming
-  (links/rechts). PgUp/PgDn = Pattern, Tab = View, Strg+PgUp/PgDn = Log scrollen, Alt+PgDn = Pattern hinter dem aktuellen duplizieren, Alt+PgUp = Pattern löschen (Strg bleibt neutral: nur Auswahl/Scroll), Strg+Leertaste = Play/Stop (Song-View: Play/Pause). Die Konsole ist beim Start zu, `^` öffnet sie.
-  Zugeklappt steuern die Tasten einen Cursor (`Cur` in `tui.h`, Aktionen `toggle_key`/`enter_key`/... in `tui.cpp`), unter dem Raster
+- Bedienung der TUI: Strg = Auswahl, Shift = weit springen bzw. beim Ändern von Werten (Alt+Hoch/Runter) auf runde Werte einrasten, Strg+Alt = fein, Alt = Repeat (hoch/runter) und Microtiming
+  (links/rechts). PgUp/PgDn = Pattern, Tab = View, Strg+PgUp/PgDn = Log scrollen, Alt+PgDn = Pattern hinter dem aktuellen duplizieren, Alt+PgUp = Pattern löschen (Strg bleibt neutral: nur Auswahl/Scroll), Leertaste = Play/Pause, Strg+Leertaste = Play von vorn (Song-View: ab Loop-Start), x/. = Steps setzen/löschen (Song: Pattern), m/s = Mute/Solo. Die Konsole ist beim Start zu, `^` öffnet sie.
+  Zugeklappt steuern die Tasten einen Cursor (`Cur` in `tui.h`, Aktionen `set_key`/`enter_key`/... in `tui.cpp`), unter dem Raster
   erklärt `info_lines()` die Zelle. Auch das erzeugt nur normale Befehle, eine Aktion = eine Zeile. Die Aktionen lesen die Steps
   aus dem zuletzt gezeichneten Frame (`geo_.texts`).
 
@@ -40,8 +40,8 @@ Loop-Produktion im Terminal: `tbd` (Engine + TUI) läuft im Terminal des Users, 
   den Socket (Töne werden gerendert und in der WAV nachgemessen, mit synthetischen Samples).
 - Neue Funktion = neuer Test, der die beabsichtigte Funktion (Hilfetext) prüft, nicht den aktuellen Code.
   Schlägt ein Test fehl: erst klären, ob Test oder Code falsch ist.
-- Nicht in `build/` bauen, solange der User tbd laufen hat. Stattdessen eine Kopie im
-  Scratchpad bauen und dort einen Test-Daemon starten:
+- `make` in `build/` ist auch bei laufendem tbd sicher: gelinkt wird nach `build/tbd.new`, dann per `mv` (Rename) ersetzt, das laufende
+  tbd behält seine alte Datei. Zum Ausprobieren eines Test-Daemons ohne den des Users:
   `TB_SOCKET=/home/drdr/dev/tty_beats/.test.sock build/tbd --offline`
   (der Socket-Pfad muss kürzer als 108 Zeichen sein). Danach `quit`.
   Der User übernimmt Änderungen mit `quit`, `make`, `build/tbd projects/demo.tb`.
@@ -51,7 +51,7 @@ Loop-Produktion im Terminal: `tbd` (Engine + TUI) läuft im Terminal des Users, 
   dort hinein, denn `help <wort>` und die Hinweise bei Fehlern werden daraus erzeugt.
 - Fehler zeigen, was als nächstes kommen kann (`hint_for`). Grundlage sind die Hilfezeilen.
   Platzhalter mit Werteliste (`values()`): `<track> <lfo> <effect> <plugin> <shape> <sample>
-  <project> <target>`. Neue Befehle sollen diese Namen benutzen. Makros können sie über
+  <project> <target> <preset>`. Neue Befehle sollen diese Namen benutzen. Makros können sie über
   `<name:track>` usw. nutzen.
 - Der Kern bleibt granular. Komfortbefehle, die sich aus Kernbefehlen zusammensetzen,
   kommen als Makro nach `macros.tb` (Syntax steht im Dateikopf) und nicht in den C++-Code.
@@ -67,16 +67,34 @@ Loop-Produktion im Terminal: `tbd` (Engine + TUI) läuft im Terminal des Users, 
   Song zwischen den Loop-Markern) und was `loop <n>` bedeutet. View, `switch` und `jump` gehören nicht zum Undo.
   Die Maus in der TUI erzeugt nur normale Befehle (`track … step …`, `song set/rm …`), ein Drag = eine Zeile = ein Undo-Schritt.
   `tests/test_tui.py` prüft Tasten und Maus über ein pty.
+- Automation: `Model::autos` (Ziel + Punkte in Takten ab 1, Bruchteile erlaubt, echte Einheiten) gilt nur in der Song-View.
+  Die Engine setzt pro Block den Basiswert des Ziels (`AutoRT`), Locks klingen darüber, LFOs addieren sich. Befehl `auto`.
+  Die Song-View zeigt sie unter den Patterns (`AUTO_H` Zeilen je Automation, `song_body`, `Tui::auto_*`): Klick/Drag setzt und verschiebt Punkte
+  (Viertel-Takte, Wert nach Zeile), Rechtsklick löscht, Klick aufs Label = Menü (Shape, clear), `+ automation` = Zielliste (`choices("automation")`).
+  Tasten: Cursor auf die Zeile, `x` Punkt, `.`/Entf löschen, Alt+Hoch/Runter Wert (ganze Takte), Enter Menü.
+- Steps: `.` Pause, `_` stiller Step (Velocity 0, aber Locks, Choke, LFO-Trigger, Noten-Ende), `o` Ghost (Hit mit dem
+  Ghost-Lock der Spur: `TrackModel::ghost_vel` und `ghost`, relativ zum aktuellen Wert, nach den Step-Locks; Enter-Menü
+  "ghost lock…"), `x X 1-9` Velocity. Sample-Spuren haben einen Voice-Filter `vcf` (SVF pro Voice, eigene Hüllkurve, Editor-Seite `f`);
+  Hüllkurve und Filter sind Ziele für Locks, LFOs und Automation (`attack`, `vcf cutoff`, ...).
 - Echtzeit: Der Audio-Thread allokiert nicht. Der Snapshot wird im Control-Thread gebaut und dort nur gelesen,
   `tests/unit.cpp` zählt Allokationen im Audio-Thread und verlangt 0. Keine festen Grenzen, außer wo sie sein müssen
   (Noten pro Step: `MAX_NOTES`, weil eine Spur so viele gleichzeitig hält; `MAX_SONG_BARS`; `MAX_VOICES`).
-- Plugins: `plugins/<name>.cpp` mit der Schnittstelle aus `include/tb_plugin.h`. Mit
-  `tb plugin build <name>` wird kompiliert und im laufenden Betrieb getauscht.
+- Plugins: `plugins/<name>/<name>.cpp` mit der Schnittstelle aus `include/tb_plugin.h`. Mit
+  `tb plugin build <name>` wird kompiliert und im laufenden Betrieb getauscht. `tb_param_info::group` (optional) gruppiert
+  Parameter: Hat ein Parameter eine Gruppe, bietet das Effekt-Menü "grid…" (`Tui::GridEd`, `fx_grid`): eine Zeile je Gruppe,
+  eine Zelle je Parameter, nur Darstellung (Befehle und Namen bleiben). Optional: `title` (Überschrift), `group_active`
+  (Punkt vor Gruppen, die klingen; reine Funktion der Parameterwerte). Bisher `poly` und `zerficker`. Das Mausrad bleibt im Grid neutral. Gleichnamige Zellen (`route`, `mix`, `rate` ...) stehen in allen Gruppen in derselben Spalte am Zeilenende,
+  die eigenen Parameter einer Gruppe vorn (`Tui::grid_load`); passt das nicht in die Breite, brechen die Zellen einfach um.
+  Optional auch `time` (`tb_time`: Position in Beats ab Loop-Start, Tempo, Play-Zustand; vor jedem `process`, damit z. B. ein Gate
+  immer an derselben Stelle im Song sitzt). Im Cursor: `m`/`s` auf einem Effekt = Bypass/Solo, Alt+Links/Rechts verschiebt ihn in der Kette.
+
+- Presets: `plugins/<name>/presets/<preset>.pre`, eine Zeile `param=wert` je Parameter (wie im Projekt). Befehl
+  `track <t> fx <effect> preset [save|load <name>]` (`cmd_preset`), Platzhalter `<preset>`; im Effekt-Menü "presets…".
+  Laden setzt alle Parameter zurück und dann die des Presets, ein Undo-Schritt; Bypass bleibt.
 
 ## Geplant, noch nicht umgesetzt (erst auf Ansage des Users)
 
-- Plugins in eigene Ordner: `plugins/<name>/<name>.cpp`, `help.txt` (erklärt, was die Parameter tun;
-  Bereiche bleiben im Code) und `presets/*.pre` (Endung `.pre`, nicht `.tb`).
+- Pro Plugin eine `help.txt` (erklärt, was die Parameter tun; Bereiche bleiben im Code).
 
 ## Aufbau
 
